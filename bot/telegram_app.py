@@ -1,0 +1,134 @@
+import asyncio
+import logging
+from typing import Any
+
+from aiogram import Bot, Dispatcher, Router
+
+from bot.clock import SystemClock
+from bot.config import AppConfig, ConfigError, load_config
+from bot.contracts import LLMProvider
+from bot.engine import BotEngine
+from bot.llm_dummy import DummyLLMProvider, FixtureLLMProvider
+from bot.persona import PersonaError, PersonaRegistry
+from bot.storage import SQLiteStorage
+from bot.telegram_io import TelegramSink, map_telegram_message, parse_bot_command
+
+logger = logging.getLogger(__name__)
+
+
+class TelegramApp:
+    def __init__(self, config: AppConfig, engine: BotEngine, personas: PersonaRegistry, bot_id: int, bot_username: str) -> None:
+        self.config, self.engine, self.personas = config, engine, personas
+        self.bot_id, self.bot_username = bot_id, bot_username
+
+    def _is_admin(self, user_id: int) -> bool:
+        return not self.config.admin_user_ids or user_id in self.config.admin_user_ids
+
+    def _is_chat_allowed(self, chat_id: int) -> bool:
+        return not self.config.allowed_chat_ids or chat_id in self.config.allowed_chat_ids
+
+    async def handle_tg_message(self, tg_msg: Any) -> str | None:
+        user = getattr(tg_msg, "from_user", None)
+        if user is None or getattr(user, "is_bot", False):
+            return None
+        chat_id, user_id = tg_msg.chat.id, user.id
+        raw = (getattr(tg_msg, "text", None) or getattr(tg_msg, "caption", None) or "").strip()
+        if not raw:
+            return None
+        cmd = parse_bot_command(raw, self.bot_username)
+        if cmd and cmd[0] == "chatid" and (self._is_admin(user_id) or self._is_chat_allowed(chat_id)):
+            reply = f"chat_id={chat_id} user_id={user_id}"
+            await self.engine.sink.send_text(chat_id, reply, reply_to_message_id=tg_msg.message_id)
+            return "chatid"
+        if not self._is_chat_allowed(chat_id):
+            logger.warning("Ignoring unauthorized chat_id=%s user_id=%s", chat_id, user_id)
+            return "unauthorized_chat"
+        if cmd is not None:
+            name, arg = cmd
+            if name == "__other_bot__":
+                return "ignored_command"
+            if name == "persona":
+                if not self._is_admin(user_id):
+                    return "unauthorized_admin"
+                if not arg:
+                    cur = self.personas.current
+                    slugs = ", ".join(self.personas.available_slugs())
+                    text = f"Active persona: {cur.slug} ({cur.name}). Available: {slugs}"
+                    await self.engine.sink.send_text(chat_id, text, reply_to_message_id=tg_msg.message_id)
+                elif arg == "reload":
+                    self.personas.reload()
+                    cur = self.personas.current
+                    text = f"Reloaded personas. Active: {cur.slug} ({cur.name})"
+                    await self.engine.sink.send_text(chat_id, text, reply_to_message_id=tg_msg.message_id)
+                else:
+                    try:
+                        p = self.personas.set_active(arg.strip())
+                        await self.engine.sink.send_text(chat_id, f"Switched persona to {p.slug} ({p.name}).")
+                    except PersonaError:
+                        slugs = ", ".join(self.personas.available_slugs())
+                        await self.engine.sink.send_text(chat_id, f"Unknown persona '{arg}'. Available: {slugs}")
+                return "persona"
+            if name == "status":
+                if not self._is_admin(user_id):
+                    return "unauthorized_admin"
+                cur = self.personas.current
+                now = self.engine.clock.now()
+                energy = self.engine.policy.current_energy(chat_id, now)
+                pending = self.engine.policy.get_state(chat_id).pending_count
+                text = f"Persona: {cur.slug} ({cur.name}) | mode={self.config.llm_mode} | energy={energy:.2f} | pending={pending}"
+                await self.engine.sink.send_text(chat_id, text)
+                return "status"
+            return "ignored_command"
+        incoming = map_telegram_message(tg_msg, bot_id=self.bot_id, bot_username=self.bot_username, storage=self.engine.storage)
+        if incoming is None:
+            return None
+        await self.engine.enqueue_message(incoming)
+        return "enqueued"
+
+
+def build_dispatcher(app: TelegramApp) -> Dispatcher:
+    dp = Dispatcher()
+    router = Router()
+
+    @router.message()
+    async def forward(message: Any) -> None:
+        await app.handle_tg_message(message)
+
+    dp.include_router(router)
+    return dp
+
+
+def create_llm_provider(config: AppConfig) -> LLMProvider:
+    if config.llm_mode == "dummy":
+        return DummyLLMProvider()
+    if config.llm_mode == "fixture":
+        return FixtureLLMProvider()
+    raise NotImplementedError("OpenRouter provider will be wired in Stage 5")
+
+
+async def run_polling(config: AppConfig | None = None) -> None:
+    logging.basicConfig(level=logging.INFO)
+    cfg = config or load_config()
+    if not cfg.tg_bot_token or "replace_with" in cfg.tg_bot_token:
+        raise ConfigError("TG_BOT_TOKEN is required")
+    storage = SQLiteStorage(cfg.db_path)
+    personas = PersonaRegistry(cfg.personas_dir, cfg.default_persona)
+    llm = create_llm_provider(cfg)
+    bot = Bot(token=cfg.tg_bot_token)
+    sink = TelegramSink(bot)
+    clock = SystemClock()
+    me = await bot.get_me()
+    bot_username = me.username or cfg.bot_username
+    engine = BotEngine(storage, personas, llm, sink, clock, bot_user_id=me.id, bot_username=bot_username, auto_schedule=True)
+    app = TelegramApp(cfg, engine, personas, me.id, bot_username)
+    dp = build_dispatcher(app)
+    try:
+        await dp.start_polling(bot, drop_pending_updates=True)
+    finally:
+        await engine.aclose()
+        storage.close()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_polling())

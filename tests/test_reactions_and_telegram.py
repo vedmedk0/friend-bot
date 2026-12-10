@@ -1,0 +1,134 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import ReactionTypeEmoji
+
+from bot.clock import FakeClock
+from bot.config import AppConfig
+from bot.contracts import GatekeeperDecision
+from bot.engine import BotEngine
+from bot.llm_dummy import DummyLLMProvider
+from bot.persona import PersonaRegistry
+from bot.policy import SocialPolicy
+from bot.reactions import normalize_reaction
+from bot.storage import SQLiteStorage
+from bot.telegram_app import TelegramApp
+from bot.telegram_io import TelegramSink, map_telegram_message
+
+
+class FakeTelegramBot:
+    def __init__(self) -> None:
+        self.chat_actions: list[dict] = []
+        self.messages: list[dict] = []
+        self.reactions: list[dict] = []
+        self.raise_reaction_bad_request = False
+
+    async def send_chat_action(self, *, chat_id: int, action: str) -> None:
+        self.chat_actions.append({"chat_id": chat_id, "action": action})
+
+    async def send_message(self, *, chat_id: int, text: str, reply_to_message_id: int | None = None) -> None:
+        self.messages.append({"chat_id": chat_id, "text": text, "reply_to_message_id": reply_to_message_id})
+
+    async def set_message_reaction(self, *, chat_id: int, message_id: int, reaction: list) -> None:
+        if self.raise_reaction_bad_request:
+            raise TelegramBadRequest(method=object(), message="restricted")
+        self.reactions.append({"chat_id": chat_id, "message_id": message_id, "reaction": reaction})
+
+
+def tg_message(chat_id: int, message_id: int, user_id: int, text: str, *, username: str = "alex", reply=None) -> SimpleNamespace:
+    user = SimpleNamespace(id=user_id, is_bot=False, username=username, first_name="Alex", last_name="")
+    return SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=message_id, from_user=user, text=text, caption=None, date=1_700_000_000, reply_to_message=reply, entities=[], caption_entities=[])
+
+
+def make_app(tmp_path: Path, config: AppConfig, bot: FakeTelegramBot, clock: FakeClock) -> tuple[TelegramApp, SQLiteStorage, BotEngine, PersonaRegistry]:
+    storage = SQLiteStorage(tmp_path / "telegram.db")
+    personas = PersonaRegistry(Path("personas"))
+    engine = BotEngine(storage, personas, DummyLLMProvider(), TelegramSink(bot), clock, bot_user_id=777, bot_username="friend_dev_bot")
+    app = TelegramApp(config, engine, personas, 777, "friend_dev_bot")
+    return app, storage, engine, personas
+
+
+def test_normalize_reaction_accepts_standard_and_strips_vs16() -> None:
+    assert normalize_reaction("👍") == "👍"
+    assert normalize_reaction("👀") == "👀"
+    assert normalize_reaction("🔥") == "🔥"
+    assert normalize_reaction("🗿") == "🗿"
+    assert normalize_reaction("❤️") == "❤"
+    assert normalize_reaction("❤️‍🔥") == "❤‍🔥"
+    assert normalize_reaction("✍️") == "✍"
+    assert normalize_reaction("🤷‍♂️") == "🤷‍♂"
+    assert [normalize_reaction(x) for x in ("💀", "😂", "🤖", "✨", "", None, "👍🔥")] == [None] * 7
+
+
+@pytest.mark.asyncio
+async def test_policy_and_sink_ignore_non_standard_reactions() -> None:
+    policy = SocialPolicy()
+    decision = GatekeeperDecision(action="react", urge=8, emoji="💀")
+    filtered = policy.apply_energy_gate(-1, decision, 1_700_000_000, hard_trigger=True)
+    assert filtered.action == "ignore"
+    assert policy.current_energy(-1, 1_700_000_000) == 1.0
+    bot = FakeTelegramBot()
+    sink = TelegramSink(bot)
+    await sink.send_reaction(-1, 1, "💀")
+    assert bot.reactions == []
+    await sink.send_reaction(-1, 1, "❤️")
+    assert len(bot.reactions) == 1
+    assert bot.reactions[0]["reaction"] == [ReactionTypeEmoji(emoji="❤")]
+    bot.raise_reaction_bad_request = True
+    await sink.send_reaction(-1, 1, "👍")
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_chat_blocked_before_storage_or_llm(tmp_path: Path) -> None:
+    bot, config = FakeTelegramBot(), AppConfig(allowed_chat_ids=frozenset({-100999}), admin_user_ids=frozenset({42}))
+    app, storage, _engine, _personas = make_app(tmp_path, config, bot, FakeClock())
+    result = await app.handle_tg_message(tg_message(-100111, 1, 7, "hello"))
+    assert result == "unauthorized_chat"
+    assert storage.count_messages(-100111) == 0
+    assert bot.messages == []
+    result = await app.handle_tg_message(tg_message(-100111, 2, 42, "/chatid"))
+    assert result == "chatid"
+    assert bot.messages[-1]["text"] == "chat_id=-100111 user_id=42"
+    assert storage.count_messages(-100111) == 0
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_persona_hot_swap_and_other_bot_command_ignored(tmp_path: Path) -> None:
+    bot = FakeTelegramBot()
+    config = AppConfig(allowed_chat_ids=frozenset({-100999}), admin_user_ids=frozenset({42}))
+    app, storage, _engine, personas = make_app(tmp_path, config, bot, FakeClock())
+    result = await app.handle_tg_message(tg_message(-100999, 1, 7, "/persona cynic"))
+    assert result == "unauthorized_admin"
+    assert personas.current.slug == "default"
+    result = await app.handle_tg_message(tg_message(-100999, 2, 42, "/persona@friend_dev_bot cynic"))
+    assert result == "persona"
+    assert personas.current.slug == "cynic"
+    assert personas.current.name == "Riku"
+    assert "Switched persona" in bot.messages[-1]["text"]
+    assert storage.count_messages(-100999) == 0
+    result = await app.handle_tg_message(tg_message(-100999, 3, 42, "/persona@some_other_bot cynic"))
+    assert result == "ignored_command"
+    assert len(bot.messages) == 1
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_group_mention_and_reply_to_bot_flow_end_to_end(tmp_path: Path) -> None:
+    bot = FakeTelegramBot()
+    config = AppConfig(allowed_chat_ids=frozenset({-100999}), admin_user_ids=frozenset())
+    app, storage, _engine, _personas = make_app(tmp_path, config, bot, FakeClock())
+    mentioned = tg_message(-100999, 10, 7, "@friend_dev_bot thoughts")
+    assert await app.handle_tg_message(mentioned) == "enqueued"
+    assert bot.chat_actions[-1] == {"chat_id": -100999, "action": "typing"}
+    assert "[Mika/dummy]" in bot.messages[-1]["text"]
+    reply_user = SimpleNamespace(id=777, is_bot=False)
+    reply_obj = SimpleNamespace(message_id=10, from_user=reply_user)
+    reply = tg_message(-100999, 11, 8, "seriously", reply=reply_obj)
+    mapped = map_telegram_message(reply, bot_id=777, bot_username="friend_dev_bot", storage=storage)
+    assert mapped is not None and mapped.is_reply_to_bot
+    assert await app.handle_tg_message(reply) == "enqueued"
+    assert "[Mika/dummy]" in bot.messages[-1]["text"]
+    storage.close()

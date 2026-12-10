@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict
 
 from bot.contracts import GatekeeperDecision, IncomingMessage
+from bot.reactions import normalize_reaction
 
 
 class PolicyConfig(BaseModel):
@@ -84,26 +85,29 @@ class SocialPolicy:
     def apply_energy_gate(self, chat_id: int, decision: GatekeeperDecision, now: float, *, hard_trigger: bool) -> GatekeeperDecision:
         energy = self.current_energy(chat_id, now)
         state = self.get_state(chat_id)
+        valid_emoji = normalize_reaction(decision.emoji)
         if decision.action == "ignore": return decision
         if decision.action == "react":
-            if not decision.emoji or decision.urge < self.config.min_react_urge or energy < self.config.min_react_energy:
+            if valid_emoji is None:
+                return GatekeeperDecision(action="ignore", urge=decision.urge, target_message_id=decision.target_message_id, reason="ignored non-standard or empty reaction emoji")
+            if decision.urge < self.config.min_react_urge or energy < self.config.min_react_energy:
                 return GatekeeperDecision(action="ignore", urge=decision.urge, target_message_id=decision.target_message_id, reason="reaction filtered by urge or energy")
             state.energy = round(max(0.0, energy - self.config.react_energy_cost), 4)
-            return decision
+            return decision.model_copy(update={"emoji": valid_emoji})
         if energy < self.config.min_reply_energy:
             if hard_trigger and energy >= self.config.min_react_energy:
                 state.energy = round(max(0.0, energy - self.config.react_energy_cost), 4)
-                return GatekeeperDecision(action="react", urge=decision.urge, emoji=decision.emoji or "👍", target_message_id=decision.target_message_id, reason="exhausted: downgraded reply to reaction")
+                return GatekeeperDecision(action="react", urge=decision.urge, emoji=valid_emoji or "👍", target_message_id=decision.target_message_id, reason="exhausted: downgraded reply to reaction")
             return GatekeeperDecision(action="ignore", urge=decision.urge, target_message_id=decision.target_message_id, reason="exhausted: cooling down")
         base = self.config.base_direct_reply_urge if hard_trigger else self.config.base_chatter_reply_urge
         required = min(10, base + round((1.0 - energy) * 5))
         if decision.urge < required:
-            if decision.emoji and decision.urge >= self.config.min_react_urge and energy >= self.config.min_react_energy:
+            if valid_emoji is not None and decision.urge >= self.config.min_react_urge and energy >= self.config.min_react_energy:
                 state.energy = round(max(0.0, energy - self.config.react_energy_cost), 4)
-                return GatekeeperDecision(action="react", urge=decision.urge, emoji=decision.emoji, target_message_id=decision.target_message_id, reason=f"urge {decision.urge} < {required}: downgraded to react")
+                return GatekeeperDecision(action="react", urge=decision.urge, emoji=valid_emoji, target_message_id=decision.target_message_id, reason=f"urge {decision.urge} < {required}: downgraded to react")
             return GatekeeperDecision(action="ignore", urge=decision.urge, target_message_id=decision.target_message_id, reason=f"urge {decision.urge} below threshold {required}")
         state.energy = round(max(0.0, energy - self.config.reply_energy_cost), 4)
-        return decision
+        return decision.model_copy(update={"emoji": valid_emoji})
     def clear_batch(self, chat_id: int) -> None:
         state = self.get_state(chat_id)
         state.pending_count = 0
