@@ -58,9 +58,7 @@ async def test_dummy_engine_flows(tmp_path: Path) -> None:
     assert sink.events[-1]["message_id"] == 2
     assert storage.count_messages(-1) == 2
 
-    decision = await engine.handle_message(
-        message(-1, 3, "what do you think @friend_dev_bot?")
-    )
+    decision = await engine.handle_message(message(-1, 3, "what do you think @friend_dev_bot?"))
     assert decision.action == "reply"
     assert [event["type"] for event in sink.events[-2:]] == ["typing", "text"]
     assert "[Mika/dummy]" in str(sink.events[-1]["text"])
@@ -73,9 +71,7 @@ async def test_dummy_engine_flows(tmp_path: Path) -> None:
 async def test_duplicate_guard(tmp_path: Path) -> None:
     storage = SQLiteStorage(tmp_path / "duplicate.db")
     personas = PersonaRegistry(Path("personas"))
-    fixture = FixtureLLMProvider(
-        decisions=[GatekeeperDecision(action="react", emoji="ok")]
-    )
+    fixture = FixtureLLMProvider(decisions=[GatekeeperDecision(action="react", emoji="ok")])
     clock = FakeClock()
     sink = ConsoleSink(printer=lambda _line: None)
     engine = BotEngine(storage, personas, fixture, sink, clock)
@@ -95,14 +91,12 @@ async def test_cli_end_to_end(tmp_path: Path) -> None:
     personas = PersonaRegistry(Path("personas"))
     clock = FakeClock()
     sink = ConsoleSink(printer=lambda _line: None)
-    engine = BotEngine(
-        storage, personas, DummyLLMProvider(), sink, clock
-    )
-    session = CLIChatSession(
-        engine, storage, personas, clock, sink, printer=lambda _line: None
-    )
+    engine = BotEngine(storage, personas, DummyLLMProvider(), sink, clock)
+    session = CLIChatSession(engine, storage, personas, clock, sink, printer=lambda _line: None)
 
     assert await session.process_line("alex: sauna tonight!") is True
+    assert sink.events == []
+    assert await session.process_line("/flush") is True
     assert sink.events[-1]["type"] == "reaction"
     assert await session.process_line("/persona cynic") is True
     assert personas.current.name == "Riku"
@@ -112,9 +106,7 @@ async def test_cli_end_to_end(tmp_path: Path) -> None:
 
     recent = storage.get_recent_messages(-1001)
     bot_msg = next(msg for msg in reversed(recent) if storage.is_bot_message(-1001, msg.message_id))
-    assert await session.process_line(
-        f"/reply {bot_msg.message_id} alex: bold claim"
-    ) is True
+    assert await session.process_line(f"/reply {bot_msg.message_id} alex: bold claim") is True
     assert sink.events[-1]["type"] == "text"
     assert await session.process_line("/quit") is False
     storage.close()

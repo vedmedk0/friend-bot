@@ -1,3 +1,5 @@
+import asyncio
+
 from bot.contracts import (
     ChatContext,
     ChatSink,
@@ -7,77 +9,92 @@ from bot.contracts import (
     LLMProvider,
 )
 from bot.persona import PersonaRegistry
+from bot.policy import SocialPolicy
 from bot.storage import SQLiteStorage
 
 
 class BotEngine:
-    def __init__(
-        self,
-        storage: SQLiteStorage,
-        persona_registry: PersonaRegistry,
-        llm: LLMProvider,
-        sink: ChatSink,
-        clock: Clock,
-        *,
-        bot_user_id: int = 0,
-        bot_username: str = "friend_dev_bot",
-        context_limit: int = 20,
-    ) -> None:
-        self.storage = storage
-        self.persona_registry = persona_registry
-        self.llm = llm
-        self.sink = sink
-        self.clock = clock
-        self.bot_user_id = bot_user_id
-        self.bot_username = bot_username.lstrip("@")
+    def __init__(self, storage: SQLiteStorage, persona_registry: PersonaRegistry, llm: LLMProvider, sink: ChatSink, clock: Clock, *, bot_user_id: int = 0, bot_username: str = "friend_dev_bot", context_limit: int = 20, policy: SocialPolicy | None = None, auto_schedule: bool = False) -> None:
+        self.storage, self.persona_registry = storage, persona_registry
+        self.llm, self.sink, self.clock = llm, sink, clock
+        self.bot_user_id, self.bot_username = bot_user_id, bot_username.lstrip("@")
         self.context_limit = context_limit
-
-    async def handle_message(
-        self, msg: IncomingMessage
-    ) -> GatekeeperDecision:
-        inserted = self.storage.save_message(msg, is_from_bot=False)
-        if not inserted:
-            return GatekeeperDecision(
-                action="ignore", urge=0, reason="duplicate message"
-            )
-        ctx = ChatContext(
-            chat_id=msg.chat_id,
-            persona=self.persona_registry.current,
-            recent_messages=self.storage.get_recent_messages(
-                msg.chat_id, limit=self.context_limit
-            ),
-        )
-        decision = await self.llm.decide_gatekeeper(ctx)
-        if decision.action == "react" and decision.emoji:
-            target_id = (
-                decision.target_message_id
-                if decision.target_message_id is not None
-                else msg.message_id
-            )
-            await self.sink.send_reaction(msg.chat_id, target_id, decision.emoji)
-        elif decision.action == "reply":
-            await self.sink.send_typing(msg.chat_id)
-            reply_text = (await self.llm.generate_reply(ctx, decision)).strip()
-            if reply_text:
-                delay = min(3.0, max(0.4, len(reply_text) * 0.03))
-                await self.clock.sleep(delay)
-                await self.sink.send_text(
-                    msg.chat_id,
-                    reply_text,
-                    reply_to_message_id=decision.target_message_id,
-                )
-                message_id = self.storage.next_synthetic_message_id(msg.chat_id)
-                bot_msg = IncomingMessage(
-                    chat_id=msg.chat_id,
-                    message_id=message_id,
-                    user_id=self.bot_user_id,
-                    username=self.bot_username,
-                    display_name=ctx.persona.name,
-                    text=reply_text,
-                    timestamp=self.clock.now(),
-                    reply_to_message_id=decision.target_message_id,
-                    is_bot_mentioned=False,
-                    is_reply_to_bot=False,
-                )
-                self.storage.save_message(bot_msg, is_from_bot=True)
+        self.policy = policy or SocialPolicy()
+        self.auto_schedule = auto_schedule
+        self._timers: dict[int, asyncio.Task[None]] = {}
+        self._bot_sequences: dict[int, int] = {}
+    async def enqueue_message(self, msg: IncomingMessage) -> GatekeeperDecision | None:
+        if not self.storage.save_message(msg, is_from_bot=False): return None
+        now = self.clock.now()
+        hard = self.policy.detect_hard_trigger(msg, self.persona_registry.current.name, self.bot_username)
+        self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
+        if self.policy.is_due(msg.chat_id, now):
+            self._cancel_timer(msg.chat_id)
+            return await self.flush_chat(msg.chat_id)
+        if self.auto_schedule:
+            self._cancel_timer(msg.chat_id)
+            self._timers[msg.chat_id] = asyncio.create_task(self._timer_loop(msg.chat_id))
+        return None
+    def _cancel_timer(self, chat_id: int) -> None:
+        task = self._timers.pop(chat_id, None)
+        if task is not None and task is not asyncio.current_task(): task.cancel()
+    async def _timer_loop(self, chat_id: int) -> None:
+        while True:
+            rem = self.policy.seconds_until_due(chat_id, self.clock.now())
+            if rem is None or rem <= 0: break
+            await self.clock.sleep(rem)
+        if self.policy.is_due(chat_id, self.clock.now()):
+            await self.flush_chat(chat_id)
+    async def flush_due(self) -> dict[int, GatekeeperDecision]:
+        now = self.clock.now()
+        chat_ids = [cid for cid in list(self.policy._states) if self.policy.is_due(cid, now)]
+        results: dict[int, GatekeeperDecision] = {}
+        for cid in chat_ids: results[cid] = await self.flush_chat(cid)
+        return results
+    async def handle_message(self, msg: IncomingMessage) -> GatekeeperDecision:
+        if not self.storage.save_message(msg, is_from_bot=False):
+            return GatekeeperDecision(action="ignore", urge=0, reason="duplicate message")
+        now = self.clock.now()
+        hard = self.policy.detect_hard_trigger(msg, self.persona_registry.current.name, self.bot_username)
+        self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
+        return await self.flush_chat(msg.chat_id, force=True)
+    async def flush_chat(self, chat_id: int, *, force: bool = False) -> GatekeeperDecision:
+        self._cancel_timer(chat_id)
+        state = self.policy.get_state(chat_id)
+        if state.pending_count == 0 and not force:
+            return GatekeeperDecision(action="ignore", urge=0, reason="nothing pending")
+        now = self.clock.now()
+        hard, fallback = state.has_hard_trigger, state.last_pending_message_id
+        if not force:
+            allowed, reason = self.policy.should_call_gatekeeper(chat_id, now)
+            if not allowed:
+                self.policy.clear_batch(chat_id)
+                return GatekeeperDecision(action="ignore", urge=0, reason=reason)
+        self.policy.clear_batch(chat_id)
+        ctx = ChatContext(chat_id=chat_id, persona=self.persona_registry.current, recent_messages=self.storage.get_recent_messages(chat_id, self.context_limit), energy=self.policy.current_energy(chat_id, now))
+        raw = await self.llm.decide_gatekeeper(ctx)
+        decision = self.policy.apply_energy_gate(chat_id, raw, self.clock.now(), hard_trigger=hard)
+        target = decision.target_message_id if decision.target_message_id is not None else fallback
+        await self._execute(chat_id, ctx, decision, target)
         return decision
+    async def _execute(self, chat_id: int, ctx: ChatContext, decision: GatekeeperDecision, target: int | None) -> None:
+        if decision.action == "react" and decision.emoji:
+            await self.sink.send_reaction(chat_id, target if target is not None else 0, decision.emoji)
+        elif decision.action == "reply":
+            await self.sink.send_typing(chat_id)
+            text = (await self.llm.generate_reply(ctx, decision)).strip()
+            if text:
+                delay = min(3.0, max(0.4, len(text) * 0.03))
+                await self.clock.sleep(delay)
+                await self.sink.send_text(chat_id, text, reply_to_message_id=target)
+                sequence = self._bot_sequences.get(chat_id, 0) + 1
+                self._bot_sequences[chat_id] = sequence
+                bot_msg = IncomingMessage(chat_id=chat_id, message_id=-sequence, user_id=self.bot_user_id, username=self.bot_username, display_name=ctx.persona.name, text=text, timestamp=self.clock.now(), reply_to_message_id=target)
+                self.storage.save_message(bot_msg, is_from_bot=True)
+    async def aclose(self) -> None:
+        tasks = list(self._timers.values())
+        self._timers.clear()
+        for task in tasks: task.cancel()
+        for task in tasks:
+            try: await task
+            except asyncio.CancelledError: pass

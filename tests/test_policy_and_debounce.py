@@ -1,0 +1,180 @@
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from bot.clock import FakeClock, SystemClock
+from bot.contracts import GatekeeperDecision, IncomingMessage
+from bot.engine import BotEngine
+from bot.llm_dummy import DummyLLMProvider, FixtureLLMProvider
+from bot.persona import PersonaRegistry
+from bot.policy import PolicyConfig, SocialPolicy
+from bot.storage import SQLiteStorage
+from cli_chat import ConsoleSink
+
+
+def message(
+    chat_id: int,
+    message_id: int,
+    text: str,
+    timestamp: float,
+    *,
+    mentioned: bool = False,
+) -> IncomingMessage:
+    return IncomingMessage(
+        chat_id=chat_id,
+        message_id=message_id,
+        user_id=100,
+        username="alex",
+        display_name="Alex",
+        text=text,
+        timestamp=timestamp,
+        is_bot_mentioned=mentioned,
+    )
+
+
+def engine_for(
+    tmp_path: Path,
+    llm,
+    clock,
+    *,
+    policy: SocialPolicy | None = None,
+    auto_schedule: bool = False,
+) -> tuple[BotEngine, SQLiteStorage, ConsoleSink]:
+    storage = SQLiteStorage(tmp_path / "stage3.db")
+    personas = PersonaRegistry(Path("personas"))
+    sink = ConsoleSink(printer=lambda _line: None)
+    engine = BotEngine(
+        storage,
+        personas,
+        llm,
+        sink,
+        clock,
+        policy=policy,
+        auto_schedule=auto_schedule,
+    )
+    return engine, storage, sink
+
+
+@pytest.mark.asyncio
+async def test_burst_debounce_batches_into_single_gatekeeper_call(
+    tmp_path: Path,
+) -> None:
+    llm = FixtureLLMProvider([GatekeeperDecision(action="react", urge=7, emoji="🔥")])
+    clock = FakeClock(initial_time=0.0)
+    engine, storage, _ = engine_for(tmp_path, llm, clock)
+    for offset, text in enumerate(["one", "two", "three", "four"]):
+        clock.advance(offset * 2 - clock.now())
+        await engine.enqueue_message(message(-1, offset + 1, text, clock.now()))
+    clock.advance(10.0)
+    await engine.flush_due()
+    assert len(llm.gatekeeper_calls) == 0
+    clock.advance(12.0)
+    await engine.flush_due()
+    assert len(llm.gatekeeper_calls) == 1
+    assert len(llm.gatekeeper_calls[0].recent_messages) == 4
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_max_wait_cap_flushes_nonstop_chatter_at_60s(
+    tmp_path: Path,
+) -> None:
+    llm = FixtureLLMProvider([GatekeeperDecision(action="ignore", urge=0)])
+    clock = FakeClock(initial_time=0.0)
+    engine, storage, _ = engine_for(tmp_path, llm, clock)
+    for index in range(7):
+        await engine.enqueue_message(message(-1, index + 1, f"chat {index}", clock.now()))
+        await engine.flush_due()
+        if index < 6:
+            clock.advance(10.0)
+    assert len(llm.gatekeeper_calls) == 1
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_low_signal_short_chatter_dropped_with_zero_llm_calls(
+    tmp_path: Path,
+) -> None:
+    llm = FixtureLLMProvider()
+    clock = FakeClock(initial_time=0.0)
+    engine, storage, _ = engine_for(tmp_path, llm, clock)
+    await engine.enqueue_message(message(-1, 1, "ok", 0.0))
+    await engine.enqueue_message(message(-1, 2, "nice", 1.0))
+    clock.advance(20.0)
+    await engine.flush_due()
+    assert llm.gatekeeper_calls == []
+    assert engine.policy.get_state(-1).pending_count == 0
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_hard_trigger_persona_name_flushes_buffered_batch_immediately(
+    tmp_path: Path,
+) -> None:
+    llm = FixtureLLMProvider([GatekeeperDecision(action="react", urge=7, emoji="👀")])
+    clock = FakeClock(initial_time=0.0)
+    engine, storage, _ = engine_for(tmp_path, llm, clock)
+    result = await engine.enqueue_message(message(-1, 1, "anyone hungry", 0.0))
+    assert result is None
+    decision = await engine.enqueue_message(message(-1, 2, "Mika are you in", 1.0))
+    assert decision is not None
+    assert len(llm.gatekeeper_calls) == 1
+    assert len(llm.gatekeeper_calls[0].recent_messages) == 2
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_energy_exhaustion_downgrades_replies_and_recovers(
+    tmp_path: Path,
+) -> None:
+    llm = DummyLLMProvider()
+    clock = FakeClock(initial_time=0.0)
+    engine, storage, sink = engine_for(tmp_path, llm, clock)
+    decisions = []
+    for index in range(1, 6):
+        clock.advance(1.0 if index > 1 else 0.0)
+        decision = await engine.enqueue_message(
+            message(
+                -1,
+                100 + index,
+                f"question {index}?",
+                clock.now(),
+                mentioned=True,
+            )
+        )
+        assert decision is not None
+        decisions.append(decision)
+    assert [decision.action for decision in decisions[:3]] == [
+        "reply",
+        "reply",
+        "reply",
+    ]
+    assert decisions[3].action == "react"
+    assert decisions[3].emoji == "👍"
+    assert decisions[4].action == "ignore"
+    assert sink.events[-1]["type"] == "reaction"
+    assert engine.policy.get_state(-1).energy < 0.01
+    clock.advance(600.0)
+    decision = await engine.enqueue_message(
+        message(-1, 6, "@bot still there?", clock.now(), mentioned=True)
+    )
+    assert decision is not None
+    assert decision.action == "reply"
+    assert engine.policy.get_state(-1).energy > 0.20
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_schedule_background_timer(tmp_path: Path) -> None:
+    llm = FixtureLLMProvider([GatekeeperDecision(action="react", urge=7, emoji="🔥")])
+    clock = SystemClock()
+    policy = SocialPolicy(PolicyConfig(debounce_seconds=0.04, min_chatter_messages=2))
+    engine, storage, sink = engine_for(tmp_path, llm, clock, policy=policy, auto_schedule=True)
+    await engine.enqueue_message(message(-1, 1, "one", clock.now()))
+    await engine.enqueue_message(message(-1, 2, "two", clock.now()))
+    await asyncio.sleep(0.09)
+    assert len(llm.gatekeeper_calls) == 1
+    assert sink.events[-1]["type"] == "reaction"
+    await engine.aclose()
+    storage.close()
