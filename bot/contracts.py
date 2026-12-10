@@ -1,0 +1,126 @@
+from typing import Literal, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class IncomingMessage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    chat_id: int
+    message_id: int
+    user_id: int
+    username: str
+    display_name: str
+    text: str
+    timestamp: float
+    reply_to_message_id: int | None = None
+    is_bot_mentioned: bool = False
+    is_reply_to_bot: bool = False
+
+
+class PersonaConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    slug: str
+    name: str
+    backstory: str
+    style_rules: list[str] = Field(default_factory=list)
+    max_sentences: int = Field(default=2, ge=1, le=6)
+    language_hint: str = "Match the language and slang of the group chat."
+    initial_stances: dict[str, str] = Field(default_factory=dict)
+
+
+class StanceRecord(BaseModel):
+    entity: str
+    entity_type: Literal["user", "topic"] = "topic"
+    affinity: float = Field(default=0.0, ge=-1.0, le=1.0)
+    opinion: str
+    flexibility: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class MemoryItem(BaseModel):
+    id: int | None = None
+    text: str
+    salience: float = Field(default=5.0, ge=0.0, le=10.0)
+    created_at: float
+    last_recalled_at: float
+    recall_count: int = 0
+
+
+class ChatContext(BaseModel):
+    chat_id: int
+    persona: PersonaConfig
+    recent_messages: list[IncomingMessage] = Field(default_factory=list)
+    weekly_digest: str = ""
+    monthly_lore: str = ""
+    relevant_stances: list[StanceRecord] = Field(default_factory=list)
+    recalled_memories: list[MemoryItem] = Field(default_factory=list)
+    energy: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
+class GatekeeperDecision(BaseModel):
+    action: Literal["ignore", "react", "reply"] = "ignore"
+    urge: int = Field(default=0, ge=0, le=10)
+    emoji: str | None = None
+    target_message_id: int | None = None
+    memory_query: str | None = None
+    reason: str = ""
+
+
+class SilenceCheckDecision(BaseModel):
+    should_speak: bool = False
+    urge: int = Field(default=0, ge=0, le=10)
+    opening_text: str | None = None
+    reason: str = ""
+
+
+class NewMemoryCandidate(BaseModel):
+    text: str
+    salience: float = Field(default=5.0, ge=1.0, le=10.0)
+
+
+class NightlyReflectionResult(BaseModel):
+    weekly_digest: str
+    monthly_lore: str | None = None
+    new_memories: list[NewMemoryCandidate] = Field(default_factory=list)
+    stance_updates: list[StanceRecord] = Field(default_factory=list)
+
+
+@runtime_checkable
+class Clock(Protocol):
+    def now(self) -> float: ...
+
+    async def sleep(self, seconds: float) -> None: ...
+
+
+@runtime_checkable
+class ChatSink(Protocol):
+    async def send_typing(self, chat_id: int) -> None: ...
+
+    async def send_text(
+        self,
+        chat_id: int,
+        text: str,
+        reply_to_message_id: int | None = None,
+    ) -> None: ...
+
+    async def send_reaction(self, chat_id: int, message_id: int, emoji: str) -> None: ...
+
+
+@runtime_checkable
+class LLMProvider(Protocol):
+    async def decide_gatekeeper(self, ctx: ChatContext) -> GatekeeperDecision: ...
+
+    async def generate_reply(
+        self, ctx: ChatContext, decision: GatekeeperDecision
+    ) -> str: ...
+
+    async def decide_silence_breaker(
+        self, ctx: ChatContext, hours_quiet: float
+    ) -> SilenceCheckDecision: ...
+
+    async def reflect_nightly(
+        self,
+        persona: PersonaConfig,
+        day_messages: list[IncomingMessage],
+        current_weekly_digest: str,
+        current_stances: list[StanceRecord],
+    ) -> NightlyReflectionResult: ...
