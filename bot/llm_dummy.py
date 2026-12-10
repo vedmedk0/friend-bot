@@ -1,0 +1,121 @@
+from collections import deque
+
+from bot.contracts import (
+    ChatContext,
+    GatekeeperDecision,
+    IncomingMessage,
+    NightlyReflectionResult,
+    PersonaConfig,
+    SilenceCheckDecision,
+    StanceRecord,
+)
+
+
+class DummyLLMProvider:
+    HOT_KEYWORDS = ("sauna", "beer", "kebab", "coffee", "pizza")
+
+    async def decide_gatekeeper(self, ctx: ChatContext) -> GatekeeperDecision:
+        if not ctx.recent_messages:
+            return GatekeeperDecision(action="ignore", urge=0, reason="empty context")
+        last = ctx.recent_messages[-1]
+        lower = last.text.lower()
+        if last.is_bot_mentioned or last.is_reply_to_bot or "?" in last.text:
+            return GatekeeperDecision(
+                action="reply",
+                urge=9,
+                target_message_id=last.message_id,
+                reason="mention, reply-to-bot, or question",
+            )
+        if "!" in last.text or any(word in lower for word in self.HOT_KEYWORDS):
+            return GatekeeperDecision(
+                action="react",
+                urge=6,
+                emoji="👀",
+                target_message_id=last.message_id,
+                reason="exclamation or hot keyword",
+            )
+        return GatekeeperDecision(action="ignore", urge=1, reason="ordinary chatter")
+
+    async def generate_reply(
+        self, ctx: ChatContext, decision: GatekeeperDecision
+    ) -> str:
+        if ctx.recent_messages:
+            last = ctx.recent_messages[-1]
+            who = f"@{last.username}" if last.username else last.display_name
+            snippet = last.text[:40]
+            return f"[{ctx.persona.name}/dummy] {who} fair point about '{snippet}'"
+        return f"[{ctx.persona.name}/dummy] hey"
+
+    async def decide_silence_breaker(
+        self, ctx: ChatContext, hours_quiet: float
+    ) -> SilenceCheckDecision:
+        if hours_quiet >= 12.0:
+            return SilenceCheckDecision(
+                should_speak=True,
+                urge=8,
+                opening_text=f"[{ctx.persona.name}/dummy] dead quiet in here, everyone alive?",
+                reason="quiet >= 12h",
+            )
+        return SilenceCheckDecision(
+            should_speak=False, urge=2, reason="quiet window too short"
+        )
+
+    async def reflect_nightly(
+        self,
+        persona: PersonaConfig,
+        day_messages: list[IncomingMessage],
+        current_weekly_digest: str,
+        current_stances: list[StanceRecord],
+    ) -> NightlyReflectionResult:
+        return NightlyReflectionResult(
+            weekly_digest=current_weekly_digest
+            or f"Dummy weekly digest ({len(day_messages)} msgs)"
+        )
+
+
+class FixtureLLMProvider:
+    def __init__(
+        self,
+        decisions: list[GatekeeperDecision] | None = None,
+        replies: list[str] | None = None,
+        silence_decisions: list[SilenceCheckDecision] | None = None,
+        reflections: list[NightlyReflectionResult] | None = None,
+    ) -> None:
+        self._decisions = deque(decisions or [])
+        self._replies = deque(replies or [])
+        self._silences = deque(silence_decisions or [])
+        self._reflections = deque(reflections or [])
+        self.gatekeeper_calls: list[ChatContext] = []
+        self.reply_calls: list[tuple[ChatContext, GatekeeperDecision]] = []
+
+    async def decide_gatekeeper(self, ctx: ChatContext) -> GatekeeperDecision:
+        self.gatekeeper_calls.append(ctx)
+        if self._decisions:
+            return self._decisions.popleft()
+        return GatekeeperDecision(action="ignore", urge=0, reason="fixture exhausted")
+
+    async def generate_reply(
+        self, ctx: ChatContext, decision: GatekeeperDecision
+    ) -> str:
+        self.reply_calls.append((ctx, decision))
+        return self._replies.popleft() if self._replies else "[fixture-empty]"
+
+    async def decide_silence_breaker(
+        self, ctx: ChatContext, hours_quiet: float
+    ) -> SilenceCheckDecision:
+        if self._silences:
+            return self._silences.popleft()
+        return SilenceCheckDecision(
+            should_speak=False, urge=0, reason="fixture exhausted"
+        )
+
+    async def reflect_nightly(
+        self,
+        persona: PersonaConfig,
+        day_messages: list[IncomingMessage],
+        current_weekly_digest: str,
+        current_stances: list[StanceRecord],
+    ) -> NightlyReflectionResult:
+        if self._reflections:
+            return self._reflections.popleft()
+        return NightlyReflectionResult(weekly_digest=current_weekly_digest)
