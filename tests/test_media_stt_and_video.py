@@ -66,11 +66,12 @@ def test_map_telegram_voice_music_video_and_round_video_note():
 @pytest.mark.asyncio
 async def test_openrouter_stt_sends_raw_base64_json_not_data_uri():
     captured = {}
+    responses = iter(("hello", "  "))
 
     async def handler(request):
         captured["url"] = str(request.url)
         captured["payload"] = request.content
-        return httpx.Response(200, json={"text": "hello"})
+        return httpx.Response(200, json={"text": next(responses)})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     transcriber = OpenRouterAudioTranscriber(
@@ -83,6 +84,7 @@ async def test_openrouter_stt_sends_raw_base64_json_not_data_uri():
     assert payload["input_audio"]["format"] == "ogg"
     assert payload["input_audio"]["data"] == base64.b64encode(b"OggS-test").decode("ascii")
     assert text == "hello"
+    assert await transcriber.transcribe(b"OggS-test", "ogg") == "[inaudible or silent]"
 
     async def fail_handler(request):
         return httpx.Response(500, json={"error": "bad"})

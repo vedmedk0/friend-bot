@@ -69,6 +69,21 @@ def test_bot_mention_requires_a_word_boundary() -> None:
     assert exact is not None and exact.is_bot_mentioned
 
 
+def test_forward_origin_labels_are_mapped() -> None:
+    forwarded = tg_message(1, 3, 7, "forwarded")
+    forwarded.forward_origin = SimpleNamespace(
+        sender_user=SimpleNamespace(first_name="Sam", last_name="Lee", username="samlee"))
+    mapped = map_telegram_message(
+        forwarded, bot_id=777, bot_username="friend_dev_bot")
+    assert mapped is not None and mapped.forwarded_from == "Sam Lee"
+
+    legacy = tg_message(1, 4, 7, "forwarded")
+    legacy.forward_from_chat = SimpleNamespace(title="Old Channel")
+    mapped_legacy = map_telegram_message(
+        legacy, bot_id=777, bot_username="friend_dev_bot")
+    assert mapped_legacy is not None and mapped_legacy.forwarded_from == "Old Channel"
+
+
 @pytest.mark.asyncio
 async def test_sink_download_fails_closed_and_send_text_returns_or_reports_id() -> None:
     class RetryBot(FakeTelegramBot):

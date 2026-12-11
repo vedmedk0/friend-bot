@@ -10,6 +10,8 @@ SUPPORTED_STT_FORMATS = frozenset({"ogg", "mp3", "m4a", "wav", "flac", "webm", "
 MAX_STT_DURATION_SECONDS = 120
 MAX_STT_BYTES = 2_000_000
 MAX_STT_CLIPS_PER_TURN = 2
+MAX_STT_ATTEMPTS = 2
+_STT_FAILURES: dict[tuple[int, int], int] = {}
 logger = logging.getLogger(__name__)
 
 
@@ -30,6 +32,14 @@ def infer_audio_format(
 
 
 def extract_telegram_media_meta(tg_msg: Any) -> dict[str, Any]:
+    animation = getattr(tg_msg, "animation", None)
+    if animation is not None:
+        thumb = getattr(animation, "thumbnail", None)
+        return {
+            "fallback_text": "[GIF]", "photo_file_id": getattr(thumb, "file_id", None),
+            "media_kind": None, "media_file_id": None, "media_duration": None,
+            "media_format": None, "media_transcript": None,
+        }
     voice = getattr(tg_msg, "voice", None)
     if voice is not None:
         dur = int(getattr(voice, "duration", 0) or 0)
@@ -111,7 +121,7 @@ class OpenRouterAudioTranscriber:
                 headers={"Authorization": f"Bearer {self.api_key}", "X-Title": "friend-bot"})
             resp.raise_for_status()
             text = (resp.json().get("text") or "").strip()
-            return text or None
+            return text or "[inaudible or silent]"
         except Exception as exc:  # noqa: BLE001
             logger.warning("OpenRouter STT failed: %s", exc)
             return None
@@ -136,36 +146,54 @@ class DummyAudioTranscriber:
 
 
 async def hydrate_media_transcripts(
-    chat_id: int,
-    messages: list[IncomingMessage],
-    storage: Any,
-    fetcher: MediaFetcher | None,
-    transcriber: AudioTranscriber | None,
+    chat_id: int, messages: list[IncomingMessage], storage: Any,
+    fetcher: MediaFetcher | None, transcriber: AudioTranscriber | None,
 ) -> list[IncomingMessage]:
-    if fetcher is None or transcriber is None:
+    if fetcher is None or transcriber is None or not messages:
         return messages
+
+    by_id = {message.message_id: message for message in messages}
     candidates: list[IncomingMessage] = []
-    if messages:
-        candidates.append(messages[-1])
-        parent_id = messages[-1].reply_to_message_id
-        parent = next((m for m in messages if m.message_id == parent_id), None)
-        if parent is not None:
-            candidates.append(parent)
+
+    def _try_add(message: IncomingMessage | None) -> None:
+        if (
+            message is not None and _needs_stt(message)
+            and _STT_FAILURES.get((chat_id, message.message_id), 0) < MAX_STT_ATTEMPTS
+            and message not in candidates and len(candidates) < MAX_STT_CLIPS_PER_TURN
+        ):
+            candidates.append(message)
+
+    last = messages[-1]
+    _try_add(last)
+    if last.reply_to_message_id is not None:
+        _try_add(by_id.get(last.reply_to_message_id))
     for message in reversed(messages):
         if len(candidates) >= MAX_STT_CLIPS_PER_TURN:
             break
-        if message not in candidates:
-            candidates.append(message)
+        _try_add(message)
+
     updated: dict[int, IncomingMessage] = {}
-    for message in candidates[:MAX_STT_CLIPS_PER_TURN]:
-        if (message.media_kind not in ("voice", "audio") or not message.media_file_id
-                or message.media_transcript or message.media_format not in SUPPORTED_STT_FORMATS):
-            continue
+    for message in candidates:
+        key = (chat_id, message.message_id)
         raw = await fetcher.fetch_media_bytes(message.media_file_id)
-        if raw:
-            text = await transcriber.transcribe(raw, message.media_format)
-            if text and storage.update_media_transcript(chat_id, message.message_id, text):
-                updated[message.message_id] = message.model_copy(update={"media_transcript": text})
+        if not raw:
+            _STT_FAILURES[key] = _STT_FAILURES.get(key, 0) + 1
+            continue
+        text = await transcriber.transcribe(raw, message.media_format)
+        if text is None:
+            _STT_FAILURES[key] = _STT_FAILURES.get(key, 0) + 1
+            continue
+        _STT_FAILURES.pop(key, None)
+        storage.update_media_transcript(chat_id, message.message_id, text)
+        updated[message.message_id] = message.model_copy(update={"media_transcript": text})
     if not updated:
         return messages
     return [updated.get(message.message_id, message) for message in messages]
+
+
+def _needs_stt(message: IncomingMessage) -> bool:
+    return (
+        message.media_kind in ("voice", "audio") and bool(message.media_file_id)
+        and not message.media_transcript
+        and message.media_format in SUPPORTED_STT_FORMATS
+    )

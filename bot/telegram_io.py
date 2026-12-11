@@ -95,6 +95,44 @@ def parse_bot_command(text: str, bot_username: str) -> tuple[str, str] | None:
     return command.lower(), arg
 
 
+def _extract_forward_label(tg_msg: Any) -> str | None:
+    def _person_label(person: Any) -> str | None:
+        if person is None:
+            return None
+        name = " ".join(
+            part for part in (
+                getattr(person, "first_name", None),
+                getattr(person, "last_name", None),
+            ) if part
+        )
+        return name or getattr(person, "username", None)
+
+    def _chat_label(chat: Any) -> str | None:
+        if chat is None:
+            return None
+        return getattr(chat, "title", None) or getattr(chat, "username", None)
+
+    origin = getattr(tg_msg, "forward_origin", None)
+    if origin is not None:
+        for label in (
+            _person_label(getattr(origin, "sender_user", None)),
+            getattr(origin, "sender_user_name", None),
+            _chat_label(getattr(origin, "sender_chat", None)),
+            _chat_label(getattr(origin, "chat", None)),
+        ):
+            if label:
+                return label
+
+    for label in (
+        _person_label(getattr(tg_msg, "forward_from", None)),
+        getattr(tg_msg, "forward_sender_name", None),
+        _chat_label(getattr(tg_msg, "forward_from_chat", None)),
+    ):
+        if label:
+            return label
+    return None
+
+
 def map_telegram_message(tg_msg: Any, *, bot_id: int, bot_username: str, storage: SQLiteStorage | None = None) -> IncomingMessage | None:
     user = getattr(tg_msg, "from_user", None)
     if user is None or getattr(user, "is_bot", False):
@@ -104,7 +142,7 @@ def map_telegram_message(tg_msg: Any, *, bot_id: int, bot_username: str, storage
     raw = (getattr(tg_msg, "text", None) or getattr(tg_msg, "caption", None) or "").strip()
     meta = {}
     if any(getattr(tg_msg, name, None) is not None
-           for name in ("voice", "audio", "video_note", "video")):
+           for name in ("animation", "voice", "audio", "video_note", "video")):
         meta = extract_telegram_media_meta(tg_msg)
         photo_file_id = photo_file_id or meta.get("photo_file_id")
         if not raw:
@@ -137,6 +175,7 @@ def map_telegram_message(tg_msg: Any, *, bot_id: int, bot_username: str, storage
         user_id=user_id, username=username, display_name=display, text=raw,
         timestamp=timestamp, reply_to_message_id=reply_id,
         is_bot_mentioned=is_mention, is_reply_to_bot=is_reply,
+        forwarded_from=_extract_forward_label(tg_msg),
         photo_file_id=photo_file_id,
         media_kind=meta.get("media_kind"), media_file_id=meta.get("media_file_id"),
         media_duration=meta.get("media_duration"), media_format=meta.get("media_format"),

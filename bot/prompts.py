@@ -19,7 +19,7 @@ def format_transcript(messages: list[IncomingMessage]) -> str:
         text = message.text
         if message.media_kind is not None or message.photo_file_id:
             tag = format_media_tag(message)
-            placeholders = {"[photo]", "[voice]", "[voice message]", "[audio]", "[video]", "[video note]", "[video message]"}
+            placeholders = {"[photo]", "[GIF]", "[voice]", "[voice message]", "[audio]", "[video]", "[video note]", "[video message]"}
             text = tag if text in placeholders else f"{tag} {text}"
         lines.append(f"[msg#{message.message_id}]{reply}{mention} {speaker}: {text}")
     return "\n".join(lines)

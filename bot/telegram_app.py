@@ -34,7 +34,7 @@ class TelegramApp:
         chat_id, user_id = tg_msg.chat.id, user.id
         raw = (getattr(tg_msg, "text", None) or getattr(tg_msg, "caption", None) or "").strip()
         has_media = any(getattr(tg_msg, name, None) is not None
-                        for name in ("voice", "audio", "video_note", "video"))
+                        for name in ("animation", "voice", "audio", "video_note", "video"))
         if not raw and getattr(tg_msg, "photo", None) is None and getattr(tg_msg, "sticker", None) is None and not has_media:
             return None
         cmd = parse_bot_command(raw, self.bot_username)
