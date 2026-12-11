@@ -63,7 +63,19 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
         return [StanceRecord.model_validate(dict(row)) for row in rows]
 
     def get_relevant_stances(self, chat_id: int, persona_slug: str, recent_messages: list[IncomingMessage], limit: int = 6) -> list[StanceRecord]:
-        text = " ".join(msg.text.lower() for msg in recent_messages)
+        placeholders = {
+            "[photo]", "[voice]", "[voice message]", "[audio]",
+            "[video]", "[video message]", "[gif]",
+        }
+        chunks: list[str] = []
+        for msg in recent_messages:
+            if msg.text.strip().lower() not in placeholders:
+                chunks.append(msg.text.lower())
+            if msg.media_transcript:
+                chunks.append(msg.media_transcript.lower())
+            if msg.image_summary:
+                chunks.append(msg.image_summary.lower())
+        text = " ".join(chunks)
         speakers = {value.lower().lstrip("@") for msg in recent_messages for value in (msg.username, msg.display_name) if value}
         all_stances = self.get_all_stances(chat_id, persona_slug)
         matched = [stance for stance in all_stances if stance.entity in speakers or re.search(rf"\b{re.escape(stance.entity)}\b", text)]

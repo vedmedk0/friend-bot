@@ -86,6 +86,22 @@ def test_stance_topic_matches_word_boundaries(tmp_path: Path) -> None:
     storage.close()
 
 
+def test_stance_matches_voice_transcript(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "stance-transcript.db")
+    store = MemoryStore(storage.conn)
+    store.apply_stance_update(
+        1, "default", StanceRecord(entity="sauna", opinion="likes saunas"), 1.0
+    )
+    voice = msg(1, 1, "[voice]", 2.0).model_copy(
+        update={"media_kind": "voice", "media_transcript": "Let's go to the sauna"}
+    )
+
+    matched = store.get_relevant_stances(1, "default", [voice])
+
+    assert [stance.entity for stance in matched] == ["sauna"]
+    storage.close()
+
+
 def test_memory_schema_includes_decay_fields_and_chat_index(tmp_path: Path) -> None:
     storage = SQLiteStorage(tmp_path / "memory-schema.db")
     MemoryStore(storage.conn)
