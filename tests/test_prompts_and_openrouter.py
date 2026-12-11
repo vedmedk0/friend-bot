@@ -13,8 +13,9 @@ from bot.contracts import (
     LLMProvider,
     PersonaConfig,
     StanceRecord,
+    VisualInput,
 )
-from bot.llm_openrouter import OpenRouterLLMProvider
+from bot.llm_openrouter import OpenRouterLLMProvider, clean_actor_reply
 from bot.prompts import build_actor_messages, build_gatekeeper_messages
 from bot.telegram_app import create_llm_provider, run_polling
 
@@ -69,6 +70,36 @@ def test_static_system_prefix_identical_across_turns() -> None:
     assert "energy: 0.40" in gate2[1]["content"]
 
 
+def test_actor_only_attaches_target_relevant_images() -> None:
+    older_photo = message(1).model_copy(update={"photo_file_id": "photo:old"})
+    ctx = context(15, 1.0).model_copy(update={
+        "recent_messages": [older_photo, message(15)],
+        "visual_inputs": [
+            VisualInput(message_id=1, data_url="data:image/jpeg;base64,old"),
+            VisualInput(message_id=15, data_url="data:image/jpeg;base64,target"),
+        ],
+    })
+    messages = build_actor_messages(
+        ctx, GatekeeperDecision(action="reply", target_message_id=15)
+    )
+    content = messages[1]["content"]
+    image_urls = [
+        part["image_url"]["url"]
+        for part in content
+        if part["type"] == "image_url"
+    ]
+    assert image_urls == ["data:image/jpeg;base64,target"]
+
+
+def test_clean_actor_reply_strips_transcript_and_bot_prefixes() -> None:
+    assert clean_actor_reply(
+        '[msg#12] [MENTIONED_YOU] Pekka (YOU): "fair enough"',
+        "Pekka",
+        "friend_dev_bot",
+    ) == "fair enough"
+    assert clean_actor_reply("@friend_dev_bot: 'hello'", "Pekka", "friend_dev_bot") == "hello"
+
+
 @pytest.mark.asyncio
 async def test_gatekeeper_parses_fenced_json_and_filters_emojis() -> None:
     requests = []
@@ -96,6 +127,7 @@ async def test_gatekeeper_parses_fenced_json_and_filters_emojis() -> None:
     assert decision.emoji == "❤"
     assert requests[0].headers["Authorization"] == "Bearer secret"
     assert json.loads(requests[0].content)["model"] == "deepseek/deepseek-v4.1-flash-1017"
+    assert json.loads(requests[0].content)["max_tokens"] == 250
     dropped = await provider.decide_gatekeeper(ctx)
     assert dropped.action == "ignore"
     await provider.aclose()

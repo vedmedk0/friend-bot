@@ -46,14 +46,41 @@ def extract_json_object(raw: str) -> dict[str, Any]:
             except json.JSONDecodeError:
                 pass
     raise ValueError("No valid JSON object found")
-def clean_actor_reply(raw: str, persona_name: str) -> str:
+def clean_actor_reply(
+    raw: str, persona_name: str, bot_username: str = ""
+) -> str:
     text = raw.strip()
     while len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
         text = text[1:-1].strip()
-    text = re.sub(rf"^(?:\[{re.escape(persona_name)}\]|{re.escape(persona_name)})"
-                  r"\s*:\s*", "", text, flags=re.IGNORECASE)
-    text = re.sub(rf"^\[{re.escape(persona_name)}\]\s+", "", text,
-                  flags=re.IGNORECASE)
+    text = re.sub(
+        r"^(?:\[msg#-?\d+\]\s*(?:\(reply->msg#-?\d+\)\s*)?"
+        r"(?:\[MENTIONED_YOU\]\s*)?)+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    labels = [
+        rf"{re.escape(persona_name)}\s+\(YOU\)",
+        re.escape(persona_name),
+        rf"\[{re.escape(persona_name)}\]",
+        "YOU",
+    ]
+    if bot_username:
+        labels.append(rf"@{re.escape(bot_username.lstrip('@'))}")
+    text = re.sub(
+        rf"^(?:{'|'.join(labels)})\s*:\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"^\[{re.escape(persona_name)}\]\s+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
     return text.strip()
 class OpenRouterLLMProvider:
     def __init__(self, *, api_key: str,
@@ -95,7 +122,7 @@ class OpenRouterLLMProvider:
         try:
             raw = await self._chat(model=self.gatekeeper_model,
                 messages=build_gatekeeper_messages(ctx), temperature=0.3,
-                max_tokens=220, json_mode=True)
+                max_tokens=450 if ctx.visual_inputs else 250, json_mode=True)
             decision = GatekeeperDecision.model_validate(extract_json_object(raw))
             emoji = normalize_reaction(decision.emoji)
             if decision.action == "react" and emoji is None:

@@ -6,7 +6,12 @@ import httpx
 import pytest
 
 from bot.clock import FakeClock
-from bot.contracts import ChatContext, GatekeeperDecision, IncomingMessage, VisualInput
+from bot.contracts import (
+    ChatContext,
+    GatekeeperDecision,
+    IncomingMessage,
+    VisualInput,
+)
 from bot.engine import BotEngine
 from bot.llm_dummy import FixtureLLMProvider
 from bot.llm_openrouter import OpenRouterLLMProvider
@@ -15,7 +20,11 @@ from bot.policy import PolicyConfig, SocialPolicy
 from bot.prompts import format_transcript
 from bot.storage import SQLiteStorage
 from bot.telegram_io import map_telegram_message
-from bot.vision import DummyMediaFetcher, pick_telegram_photo_file_id
+from bot.vision import (
+    DummyMediaFetcher,
+    hydrate_visual_inputs,
+    pick_telegram_photo_file_id,
+)
 from cli_chat import ConsoleSink
 
 
@@ -53,6 +62,19 @@ def test_map_telegram_bare_photo_captioned_photo_and_sticker() -> None:
                               photo=None, sticker=SimpleNamespace(emoji="🤡"))
     mapped = map_telegram_message(sticker, bot_id=777, bot_username="friend_dev_bot")
     assert mapped.text == "[sent 🤡 sticker]" and mapped.photo_file_id is None
+
+
+@pytest.mark.asyncio
+async def test_failed_vision_download_stops_after_two_attempts() -> None:
+    photo = message(
+        903, "[photo]", photo_file_id="missing:retry",
+    ).model_copy(update={"chat_id": -903})
+    fetcher = DummyMediaFetcher()
+
+    for _ in range(2):
+        assert await hydrate_visual_inputs([photo], fetcher) == []
+    assert await hydrate_visual_inputs([photo], fetcher) == []
+    assert fetcher.fetched_file_ids == ["missing:retry", "missing:retry"]
 
 
 @pytest.mark.asyncio
@@ -149,5 +171,7 @@ async def test_openrouter_multimodal_payload_preserves_static_system_cache() -> 
     assert payload["messages"][1]["content"][0]["type"] == "text"
     assert payload["messages"][1]["content"][1] == {
         "type":"image_url","image_url":{"url":"data:image/jpeg;base64,..."}}
+    assert payload["max_tokens"] == 450
+    assert "message_ids: [1]" in payload["messages"][1]["content"][0]["text"]
     assert decision.image_descriptions == {1:"cat in a sauna"}
     await provider.aclose()

@@ -2,10 +2,12 @@ import base64
 from collections.abc import Sequence
 from typing import Any
 
-from bot.contracts import IncomingMessage, MediaFetcher, VisualInput
+from bot.contracts import ChatContext, IncomingMessage, MediaFetcher, VisualInput
 
 MAX_VISION_IMAGES_PER_TURN = 2
+MAX_VISION_ATTEMPTS = 2
 MAX_IMAGE_BYTES = 2_000_000
+_VISION_ATTEMPTS: dict[tuple[int, int], int] = {}
 
 
 def pick_telegram_photo_file_id(
@@ -45,10 +47,14 @@ def select_messages_needing_vision(
     by_id = {message.message_id: message for message in messages}
     if messages:
         last = messages[-1]
-        if last.photo_file_id and not last.image_summary:
+        if (last.photo_file_id and not last.image_summary
+                and _VISION_ATTEMPTS.get((last.chat_id, last.message_id), 0)
+                < MAX_VISION_ATTEMPTS):
             selected.append(last)
         parent = by_id.get(last.reply_to_message_id) if last.reply_to_message_id else None
         if (parent and parent.photo_file_id
+                and _VISION_ATTEMPTS.get((parent.chat_id, parent.message_id), 0)
+                < MAX_VISION_ATTEMPTS
                 and (not parent.image_summary or last.is_bot_mentioned or last.is_reply_to_bot)
                 and parent not in selected):
             selected.append(parent)
@@ -57,6 +63,8 @@ def select_messages_needing_vision(
             if len(selected) >= max_images:
                 break
             if (message.photo_file_id and not message.image_summary
+                    and _VISION_ATTEMPTS.get((message.chat_id, message.message_id), 0)
+                    < MAX_VISION_ATTEMPTS
                     and message not in selected):
                 selected.append(message)
     return sorted(selected, key=lambda message: message.message_id)[:max_images]
@@ -72,10 +80,34 @@ async def hydrate_visual_inputs(
     visuals: list[VisualInput] = []
     for message in select_messages_needing_vision(messages, max_images):
         if message.photo_file_id:
+            key = (message.chat_id, message.message_id)
+            _VISION_ATTEMPTS[key] = _VISION_ATTEMPTS.get(key, 0) + 1
             url = await fetcher.fetch_image_data_url(message.photo_file_id)
             if url:
                 visuals.append(VisualInput(message_id=message.message_id, data_url=url))
     return visuals
+
+
+def filter_actor_visual_inputs(
+    ctx: ChatContext, target_message_id: int | None
+) -> list[VisualInput]:
+    relevant_ids: set[int] = set()
+    if target_message_id is not None:
+        relevant_ids.add(target_message_id)
+        target = next(
+            (message for message in ctx.recent_messages
+             if message.message_id == target_message_id),
+            None,
+        )
+        if target and target.reply_to_message_id is not None:
+            relevant_ids.add(target.reply_to_message_id)
+    if ctx.recent_messages:
+        latest = ctx.recent_messages[-1]
+        relevant_ids.add(latest.message_id)
+        if latest.reply_to_message_id is not None:
+            relevant_ids.add(latest.reply_to_message_id)
+    return [visual for visual in ctx.visual_inputs
+            if visual.message_id in relevant_ids]
 
 
 class DummyMediaFetcher:

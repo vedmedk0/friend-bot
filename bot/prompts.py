@@ -4,6 +4,7 @@ from typing import Any
 from bot.contracts import (ChatContext, GatekeeperDecision, IncomingMessage,
                            PersonaConfig, StanceRecord)
 from bot.media_stt import format_media_tag
+from bot.vision import filter_actor_visual_inputs
 
 ALLOWED_PROMPT_EMOJIS = "👍 👎 ❤ 🔥 👏 😁 🤔 🤯 😱 🎉 🤩 🙏 👌 🤡 👀 💯 🤣 ⚡ 🏆 😭 🗿 😎 🤷 🫡 🤝"
 
@@ -66,8 +67,12 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
     user = f"energy: {ctx.energy:.2f}{_stance_lines(ctx)}\nrecent_messages:\n"
     transcript = format_transcript(ctx.recent_messages)
     if ctx.visual_inputs:
-        ids = ", ".join(f"msg#{visual.message_id}" for visual in ctx.visual_inputs)
-        user += transcript + f"\nAttached images in order: {ids}. Fill image_descriptions for them."
+        ids = ", ".join(str(visual.message_id) for visual in ctx.visual_inputs)
+        user += (
+            transcript
+            + f"\nAttached images in order for message_ids: [{ids}]. "
+            'Fill image_descriptions using exact numeric string keys (e.g. {"104": "..."}).'
+        )
         content: Any = [{"type": "text", "text": user}]
         content += [{"type": "image_url", "image_url": {"url": visual.data_url}} for visual in ctx.visual_inputs]
         return [{"role": "system", "content": system},
@@ -105,9 +110,10 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
                  f"target_message_id: {decision.target_message_id}")
     parts.append("recent_messages:\n" + format_transcript(ctx.recent_messages))
     user = "\n".join(part for part in parts if part)
-    if ctx.visual_inputs:
+    visuals = filter_actor_visual_inputs(ctx, decision.target_message_id)
+    if visuals:
         content: Any = [{"type": "text", "text": user}]
-        content += [{"type": "image_url", "image_url": {"url": visual.data_url}} for visual in ctx.visual_inputs]
+        content += [{"type": "image_url", "image_url": {"url": visual.data_url}} for visual in visuals]
         return [{"role": "system", "content": system},
                 {"role": "user", "content": content}]
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
