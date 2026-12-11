@@ -1,21 +1,17 @@
-import asyncio
+import asyncio  # isort: skip_file
+import logging
 
-from bot.contracts import (
-    AudioTranscriber,
-    ChatContext,
-    ChatSink,
-    Clock,
-    GatekeeperDecision,
-    IncomingMessage,
-    LLMProvider,
-    MediaFetcher,
-)
+from bot.contracts import (AudioTranscriber, ChatContext, ChatSink, Clock,
+                           GatekeeperDecision, IncomingMessage, LLMProvider,
+                           MediaFetcher)
 from bot.media_stt import hydrate_media_transcripts
 from bot.memory_store import MemoryStore
 from bot.persona import PersonaRegistry
 from bot.policy import SocialPolicy
 from bot.storage import SQLiteStorage
 from bot.vision import hydrate_visual_inputs
+
+logger = logging.getLogger(__name__)
 
 
 class BotEngine:
@@ -47,12 +43,18 @@ class BotEngine:
         task = self._timers.pop(chat_id, None)
         if task is not None and task is not asyncio.current_task(): task.cancel()
     async def _timer_loop(self, chat_id: int) -> None:
-        while True:
-            rem = self.policy.seconds_until_due(chat_id, self.clock.now())
-            if rem is None or rem <= 0: break
-            await self.clock.sleep(rem)
-        if self.policy.is_due(chat_id, self.clock.now()):
-            await self.flush_chat(chat_id)
+        try:
+            while True:
+                rem = self.policy.seconds_until_due(chat_id, self.clock.now())
+                if rem is None or rem <= 0: break
+                await self.clock.sleep(rem)
+            if self.policy.is_due(chat_id, self.clock.now()):
+                await self.flush_chat(chat_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Timer flush failed for chat %s: %s", chat_id, exc)
+        finally:
+            if self._timers.get(chat_id) is asyncio.current_task():
+                self._timers.pop(chat_id, None)
     async def flush_due(self) -> dict[int, GatekeeperDecision]:
         now = self.clock.now()
         chat_ids = [cid for cid in list(self.policy._states) if self.policy.is_due(cid, now)]
@@ -99,20 +101,18 @@ class BotEngine:
         visuals = await hydrate_visual_inputs(recent, self.media_fetcher)
         ctx = ChatContext(chat_id=chat_id, persona=persona, recent_messages=recent, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, energy=self.policy.current_energy(chat_id, now), visual_inputs=visuals)
         raw = await self.llm.decide_gatekeeper(ctx)
-        updated = False
-        for message_id, description in raw.image_descriptions.items():
-            if self.storage.update_image_summary(chat_id, message_id, description):
-                updated = True
-        if updated:
-            recent = self.storage.get_recent_messages(chat_id, self.context_limit)
+        updates = {mid: desc for mid, desc in raw.image_descriptions.items() if self.storage.update_image_summary(chat_id, mid, desc)}
+        if updates:
+            recent = [m.model_copy(update={"image_summary": updates[m.message_id]}) if m.message_id in updates else m for m in recent]
             ctx = ctx.model_copy(update={"recent_messages": recent})
         decision = self.policy.apply_energy_gate(chat_id, raw, self.clock.now(), hard_trigger=hard)
         target = decision.target_message_id if decision.target_message_id is not None else fallback
         await self._execute(chat_id, ctx, decision, target)
         return decision
     async def _execute(self, chat_id: int, ctx: ChatContext, decision: GatekeeperDecision, target: int | None) -> None:
-        if decision.action == "react" and decision.emoji:
-            await self.sink.send_reaction(chat_id, target if target is not None else 0, decision.emoji)
+        valid_target = target if target is not None and target > 0 else None
+        if decision.action == "react" and decision.emoji and valid_target is not None:
+            await self.sink.send_reaction(chat_id, valid_target, decision.emoji)
         elif decision.action == "reply":
             if self.memory_store is not None:
                 query = decision.memory_query or (
@@ -125,12 +125,15 @@ class BotEngine:
             await self.sink.send_typing(chat_id)
             text = (await self.llm.generate_reply(ctx, decision)).strip()
             if text:
-                delay = min(3.0, max(0.4, len(text) * 0.03))
-                await self.clock.sleep(delay)
-                await self.sink.send_text(chat_id, text, reply_to_message_id=target)
-                sequence = self._bot_sequences.get(chat_id, 0) + 1
-                self._bot_sequences[chat_id] = sequence
-                bot_msg = IncomingMessage(chat_id=chat_id, message_id=-sequence, user_id=self.bot_user_id, username=self.bot_username, display_name=ctx.persona.name, text=text, timestamp=self.clock.now(), reply_to_message_id=target)
+                await self.clock.sleep(min(3.0, max(0.4, len(text) * 0.03)))
+                sent_id = await self.sink.send_text(chat_id, text, reply_to_message_id=valid_target)
+                if sent_id == 0: return
+                if isinstance(sent_id, int) and sent_id > 0:
+                    msg_id = sent_id
+                else:
+                    msg_id = -(self._bot_sequences.get(chat_id, 0) + 1)
+                    self._bot_sequences[chat_id] = -msg_id
+                bot_msg = IncomingMessage(chat_id=chat_id, message_id=msg_id, user_id=self.bot_user_id, username=self.bot_username, display_name=ctx.persona.name, text=text, timestamp=self.clock.now(), reply_to_message_id=valid_target)
                 self.storage.save_message(bot_msg, is_from_bot=True)
     async def aclose(self) -> None:
         tasks = list(self._timers.values())

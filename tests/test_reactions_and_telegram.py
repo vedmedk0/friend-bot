@@ -2,7 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import ReactionTypeEmoji
 
 from bot.clock import FakeClock
@@ -60,6 +60,34 @@ def test_normalize_reaction_accepts_standard_and_strips_vs16() -> None:
     assert normalize_reaction("✍️") == "✍"
     assert normalize_reaction("🤷‍♂️") == "🤷‍♂"
     assert [normalize_reaction(x) for x in ("💀", "😂", "🤖", "✨", "", None, "👍🔥")] == [None] * 7
+
+
+def test_bot_mention_requires_a_word_boundary() -> None:
+    partial = map_telegram_message(tg_message(1, 1, 7, "@friend_dev_bot_extra"), bot_id=777, bot_username="friend_dev_bot")
+    exact = map_telegram_message(tg_message(1, 2, 7, "Hi @FRIEND_DEV_BOT!"), bot_id=777, bot_username="friend_dev_bot")
+    assert partial is not None and not partial.is_bot_mentioned
+    assert exact is not None and exact.is_bot_mentioned
+
+
+@pytest.mark.asyncio
+async def test_sink_download_fails_closed_and_send_text_returns_or_reports_id() -> None:
+    class RetryBot(FakeTelegramBot):
+        async def send_message(self, *, chat_id: int, text: str, reply_to_message_id: int | None = None):
+            if reply_to_message_id is not None:
+                raise TelegramBadRequest(method=object(), message="invalid reply")
+            return SimpleNamespace(message_id=42)
+
+        async def download(self, file, destination=None):
+            raise RuntimeError("download failed")
+
+    class FailedBot(FakeTelegramBot):
+        async def send_message(self, *, chat_id: int, text: str, reply_to_message_id: int | None = None):
+            raise TelegramAPIError(method=object(), message="send failed")
+
+    sink = TelegramSink(RetryBot())
+    assert await sink.fetch_media_bytes("file") is None
+    assert await sink.send_text(1, "hello", reply_to_message_id=7) == 42
+    assert await TelegramSink(FailedBot()).send_text(1, "hello") == 0
 
 
 @pytest.mark.asyncio

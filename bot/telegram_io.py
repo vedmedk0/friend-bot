@@ -1,5 +1,6 @@
 import io
 import logging
+import re
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -41,7 +42,7 @@ class TelegramSink:
             await self.bot.download(file_id, destination=buf)
             data = buf.getvalue()
             return data if data and len(data) <= MAX_STT_BYTES else None
-        except TelegramAPIError as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to download Telegram media: %s", exc)
             return None
 
@@ -51,12 +52,23 @@ class TelegramSink:
         except TelegramAPIError as exc:
             logger.warning("Failed to send typing action: %s", exc)
 
-    async def send_text(self, chat_id: int, text: str, reply_to_message_id: int | None = None) -> None:
+    async def send_text(self, chat_id: int, text: str, reply_to_message_id: int | None = None) -> int | None:
         try:
-            await self.bot.send_message(chat_id=chat_id, text=text, reply_to_message_id=reply_to_message_id)
-        except TelegramBadRequest:
+            sent = await self.bot.send_message(chat_id=chat_id, text=text, reply_to_message_id=reply_to_message_id)
+            return getattr(sent, "message_id", None)
+        except TelegramBadRequest as exc:
             if reply_to_message_id is not None:
-                await self.bot.send_message(chat_id=chat_id, text=text)
+                try:
+                    sent = await self.bot.send_message(chat_id=chat_id, text=text)
+                    return getattr(sent, "message_id", None)
+                except TelegramAPIError as retry_exc:
+                    logger.warning("Retry send_message failed: %s", retry_exc)
+                    return 0
+            logger.warning("Failed to send message: %s", exc)
+            return 0
+        except TelegramAPIError as exc:
+            logger.warning("Failed to send message: %s", exc)
+            return 0
 
     async def send_reaction(self, chat_id: int, message_id: int, emoji: str) -> None:
         valid = normalize_reaction(emoji)
@@ -116,8 +128,8 @@ def map_telegram_message(tg_msg: Any, *, bot_id: int, bot_username: str, storage
     is_reply = bool(reply is not None and getattr(reply, "from_user", None) is not None and reply.from_user.id == bot_id)
     if not is_reply and storage is not None and reply_id is not None:
         is_reply = storage.is_bot_message(tg_msg.chat.id, reply_id)
-    name = bot_username.strip().lstrip("@").lower()
-    is_mention = bool(name and f"@{name}" in raw.lower())
+    name = bot_username.strip().lstrip("@")
+    is_mention = bool(name and re.search(rf"@{re.escape(name)}\b", raw, re.IGNORECASE))
     entities = list(getattr(tg_msg, "entities", None) or []) + list(getattr(tg_msg, "caption_entities", None) or [])
     if any(getattr(entity, "type", None) == "text_mention" and getattr(getattr(entity, "user", None), "id", None) == bot_id for entity in entities):
         is_mention = True
