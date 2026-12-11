@@ -1,10 +1,12 @@
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict
 
 from bot.contracts import GatekeeperDecision, IncomingMessage
 from bot.reactions import normalize_reaction
+from bot.text_match import matches_any_phrase
 
 
 class PolicyConfig(BaseModel):
@@ -30,6 +32,7 @@ class ChatBufferState:
     first_pending_at: float | None = None
     last_pending_at: float | None = None
     has_hard_trigger: bool = False
+    has_protocol_mention: bool = False
     last_pending_message_id: int | None = None
     energy: float = 1.0
     last_energy_ts: float | None = None
@@ -48,13 +51,19 @@ class SocialPolicy:
     def is_warm(self, chat_id: int, now: float) -> bool:
         last = self.get_state(chat_id).last_bot_reply_at
         return last is not None and 0.0 <= (now - last) <= self.config.warm_window_seconds
-    def detect_hard_trigger(self, msg: IncomingMessage, persona_name: str, bot_username: str) -> bool:
-        if msg.is_bot_mentioned or msg.is_reply_to_bot or "@bot" in msg.text.lower():
+    def detect_protocol_mention(self, msg: IncomingMessage, bot_username: str) -> bool:
+        if msg.is_bot_mentioned or msg.is_reply_to_bot:
             return True
-        for token in (persona_name.strip(), bot_username.strip().lstrip("@")):
-            if token and re.search(rf"\b{re.escape(token)}\b", msg.text, re.IGNORECASE):
-                return True
-        return False
+        clean_user = bot_username.strip().lstrip("@")
+        handles = ["bot", re.escape(clean_user)] if clean_user else ["bot"]
+        return bool(re.search(rf"(?<!\w)@(?:{'|'.join(handles)})(?!\w)", msg.text, re.IGNORECASE))
+    def detect_hard_trigger(self, msg: IncomingMessage, persona_name: str, bot_username: str, aliases: Sequence[str] = ()) -> bool:
+        if self.detect_protocol_mention(msg, bot_username):
+            return True
+        clean_user = bot_username.strip().lstrip("@")
+        if clean_user and re.search(rf"(?<!\w){re.escape(clean_user)}(?!\w)", msg.text, re.IGNORECASE):
+            return True
+        return matches_any_phrase(msg.text, (persona_name, *aliases), min_stem=2)
     def current_energy(self, chat_id: int, now: float) -> float:
         state = self.get_state(chat_id)
         if state.last_energy_ts is None:
@@ -80,6 +89,7 @@ class SocialPolicy:
         state.last_pending_at = now
         state.last_pending_message_id = msg.message_id
         state.has_hard_trigger = state.has_hard_trigger or hard_trigger
+        state.has_protocol_mention = state.has_protocol_mention or msg.is_bot_mentioned or msg.is_reply_to_bot
         if hard_trigger:
             state.last_hard_trigger_at = now
         return state
@@ -157,6 +167,7 @@ class SocialPolicy:
         state.first_pending_at = None
         state.last_pending_at = None
         state.has_hard_trigger = False
+        state.has_protocol_mention = False
         state.last_hard_trigger_at = None
         state.last_pending_message_id = None
     def defer_or_clear_batch(self, chat_id: int, now: float, reason: str) -> None:

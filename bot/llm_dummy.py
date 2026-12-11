@@ -10,6 +10,7 @@ from bot.contracts import (
     SilenceCheckDecision,
     StanceRecord,
 )
+from bot.policy import SocialPolicy
 
 
 class DummyLLMProvider:
@@ -24,15 +25,19 @@ class DummyLLMProvider:
             visual.message_id: f"dummy vision summary for msg#{visual.message_id}"
             for visual in ctx.visual_inputs
         }
+        addressed = SocialPolicy().detect_hard_trigger(
+            last, ctx.persona.name, ctx.bot_username, ctx.persona.aliases
+        )
         if (ctx.visual_inputs and last.photo_file_id
-                and not (last.is_bot_mentioned or last.is_reply_to_bot or "?" in last.text)):
+                and not (addressed or "?" in last.text)):
             return GatekeeperDecision(
                 action="react", urge=6, emoji="👀",
                 target_message_id=last.message_id,
                 image_descriptions=image_descriptions,
                 reason="photo attention",
+                direct_address=False,
             )
-        if last.is_bot_mentioned or last.is_reply_to_bot or "?" in last.text:
+        if addressed or "?" in last.text:
             return GatekeeperDecision(
                 action="reply",
                 urge=9,
@@ -40,6 +45,7 @@ class DummyLLMProvider:
                 memory_query=last.text,
                 image_descriptions=image_descriptions,
                 reason="mention, reply-to-bot, or question",
+                direct_address=addressed,
             )
         if "!" in last.text or any(word in lower for word in self.HOT_KEYWORDS):
             return GatekeeperDecision(
@@ -49,12 +55,14 @@ class DummyLLMProvider:
                 target_message_id=last.message_id,
                 image_descriptions=image_descriptions,
                 reason="exclamation or hot keyword",
+                direct_address=False,
             )
         return GatekeeperDecision(
             action="ignore",
             urge=1,
             image_descriptions=image_descriptions,
             reason="ordinary chatter",
+            direct_address=False,
         )
 
     async def generate_reply(

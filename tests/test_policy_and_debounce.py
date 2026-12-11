@@ -124,7 +124,7 @@ async def test_hard_trigger_persona_name_flushes_buffered_batch_immediately(
     assert len(llm.gatekeeper_calls) == 1
     assert len(llm.gatekeeper_calls[0].recent_messages) == 2
     stored = storage.get_message_by_id(-1, 2)
-    assert stored is not None and stored.is_bot_mentioned
+    assert stored is not None and not stored.is_bot_mentioned
     storage.close()
 
 

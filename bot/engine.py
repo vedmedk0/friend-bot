@@ -31,12 +31,7 @@ class BotEngine:
 
     async def enqueue_message(self, msg: IncomingMessage) -> GatekeeperDecision | None:
         now = self.clock.now()
-        persona = self.persona_registry.get_for_chat(msg.chat_id)
-        hard = self.policy.detect_hard_trigger(msg, persona.name, self.bot_username)
-        if hard and not (msg.is_bot_mentioned or msg.is_reply_to_bot):
-            msg = msg.model_copy(update={"is_bot_mentioned": True})
-        if not self.storage.save_message(msg, is_from_bot=False): return None
-        self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
+        if not self._ingest_incoming(msg, now): return None
         if self.policy.is_due(msg.chat_id, now):
             self._cancel_timer(msg.chat_id)
             return await self.flush_chat(msg.chat_id)
@@ -67,15 +62,18 @@ class BotEngine:
         for cid in chat_ids: results[cid] = await self.flush_chat(cid)
         return results
     async def handle_message(self, msg: IncomingMessage) -> GatekeeperDecision:
-        persona = self.persona_registry.get_for_chat(msg.chat_id)
-        hard = self.policy.detect_hard_trigger(msg, persona.name, self.bot_username)
-        if hard and not (msg.is_bot_mentioned or msg.is_reply_to_bot):
-            msg = msg.model_copy(update={"is_bot_mentioned": True})
-        if not self.storage.save_message(msg, is_from_bot=False):
+        if not self._ingest_incoming(msg, self.clock.now()):
             return GatekeeperDecision(action="ignore", urge=0, reason="duplicate message")
-        now = self.clock.now()
-        self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
         return await self.flush_chat(msg.chat_id, force=True)
+    def _ingest_incoming(self, msg: IncomingMessage, now: float) -> bool:
+        persona = self.persona_registry.get_for_chat(msg.chat_id)
+        protocol = self.policy.detect_protocol_mention(msg, self.bot_username)
+        if protocol and not (msg.is_bot_mentioned or msg.is_reply_to_bot):
+            msg = msg.model_copy(update={"is_bot_mentioned": True})
+        hard = protocol or self.policy.detect_hard_trigger(msg, persona.name, self.bot_username, persona.aliases)
+        if not self.storage.save_message(msg, is_from_bot=False): return False
+        self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
+        return True
     async def flush_chat(self, chat_id: int, *, force: bool = False) -> GatekeeperDecision:
         self._cancel_timer(chat_id)
         lock = self._flush_locks.setdefault(chat_id, asyncio.Lock())
@@ -96,7 +94,7 @@ class BotEngine:
         if state.pending_count == 0 and not force:
             return GatekeeperDecision(action="ignore", urge=0, reason="nothing pending")
         now = self.clock.now()
-        hard, fallback = state.has_hard_trigger, state.last_pending_message_id
+        hard, protocol_direct, fallback = state.has_hard_trigger, state.has_protocol_mention, state.last_pending_message_id
         if not force:
             allowed, reason = self.policy.should_call_gatekeeper(chat_id, now)
             if not allowed:
@@ -143,7 +141,8 @@ class BotEngine:
             ctx = ctx.model_copy(
                 update={"recent_messages": recent, "relevant_stances": relevant}
             )
-        decision = self.policy.apply_energy_gate(chat_id, raw, self.clock.now(), hard_trigger=hard)
+        effective_hard = hard if raw.direct_address is None else (protocol_direct or raw.direct_address)
+        decision = self.policy.apply_energy_gate(chat_id, raw, self.clock.now(), hard_trigger=effective_hard)
         target = decision.target_message_id if decision.target_message_id is not None else fallback
         await self._execute(chat_id, ctx, decision, target)
         return decision

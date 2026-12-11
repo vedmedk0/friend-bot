@@ -1,24 +1,12 @@
 import math
-import re
 import sqlite3
 
 from bot.contracts import IncomingMessage, MemoryItem, PersonaConfig, StanceRecord
+from bot.text_match import build_fts_query, fold_text, phrase_matches
 
 
 def sanitize_fts_query(raw: str | None) -> str:
-    if not raw:
-        return ""
-    words = re.findall(r"\w+", raw.lower(), flags=re.UNICODE)
-    unique = [word for word in dict.fromkeys(words) if len(word) >= 2][:12]
-    terms: list[str] = []
-    for token in unique:
-        if token.isdigit() or len(token) <= 4:
-            terms.append(f'"{token}"')
-        elif len(token) == 5:
-            terms.append(f'"{token[:4]}"*')
-        else:
-            terms.append(f'"{token[:max(5, len(token) - 2)]}"*')
-    return " OR ".join(dict.fromkeys(terms))
+    return build_fts_query(raw)
 
 
 class MemoryStore:
@@ -86,10 +74,18 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
                 chunks.append(msg.media_transcript.lower())
             if msg.image_summary:
                 chunks.append(msg.image_summary.lower())
-        text = " ".join(chunks)
-        speakers = {value.lower().lstrip("@") for msg in recent_messages for value in (msg.username, msg.display_name, msg.display_name.split()[0] if msg.display_name.split() else "") if value}
+        folded_text = fold_text(" ".join(chunks))
+        speakers = {fold_text(value).lstrip("@") for msg in recent_messages for value in (msg.username, msg.display_name, msg.display_name.split()[0] if msg.display_name.split() else "") if value}
         all_stances = self.get_all_stances(chat_id, persona_slug)
-        matched = [stance for stance in all_stances if stance.entity in speakers or re.search(rf"\b{re.escape(stance.entity)}\b", text)]
+        matched = [
+            stance for stance in all_stances
+            if fold_text(stance.entity) in speakers
+            or phrase_matches(
+                folded_text, stance.entity,
+                min_stem=2 if stance.entity_type == "user" else 3,
+                prefolded=True,
+            )
+        ]
         return matched[:limit]
 
     def add_memory(self, chat_id: int, text: str, *, salience: float = 5.0, now: float) -> MemoryItem:

@@ -123,7 +123,7 @@ class BotJobs:
         ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.config.timezone, now_ts=now, recent_messages=recent, weekly_digest=weekly, monthly_lore=monthly, relevant_stances=stances, stances_seeded=True, energy=self.policy.current_energy(chat_id, now))
         decision = await self.llm.decide_silence_breaker(ctx, hours_quiet)
         self._next_quiet_target[chat_id] = self._rng.uniform(self.config.min_quiet_hours, self.config.max_quiet_hours)
-        text = clean_actor_reply(decision.opening_text or "", persona.name, self.bot_username)
+        text = clean_actor_reply(decision.opening_text or "", persona.name, self.bot_username, persona.aliases)
         if not decision.should_speak or decision.urge < self.config.min_silence_urge or not text:
             return SilenceCheckDecision(should_speak=False, urge=decision.urge, reason=decision.reason or "urge below silence threshold")
         await self.sink.send_typing(chat_id)

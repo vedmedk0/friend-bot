@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from collections.abc import Sequence
 from typing import Any
 
 import httpx
@@ -23,6 +24,7 @@ from bot.prompts import (
     build_silence_messages,
 )
 from bot.reactions import normalize_reaction
+from bot.text_match import loose_label_pattern
 
 logger = logging.getLogger(__name__)
 HTTP_ERRORS = (httpx.HTTPError, ValueError, ValidationError, KeyError, IndexError)
@@ -48,7 +50,8 @@ def extract_json_object(raw: str) -> dict[str, Any]:
                 pass
     raise ValueError("No valid JSON object found")
 def clean_actor_reply(
-    raw: str, persona_name: str, bot_username: str = ""
+    raw: str, persona_name: str, bot_username: str = "",
+    aliases: Sequence[str] = (),
 ) -> str:
     text = raw.strip()
     while len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
@@ -60,26 +63,28 @@ def clean_actor_reply(
         text,
         flags=re.IGNORECASE,
     ).strip()
-    labels = [
-        rf"{re.escape(persona_name)}\s+\(YOU\)",
-        re.escape(persona_name),
-        rf"\[{re.escape(persona_name)}\]",
-        "YOU",
-    ]
-    if bot_username:
-        labels.append(rf"@{re.escape(bot_username.lstrip('@'))}")
+    raw_names = sorted({n.strip() for n in (persona_name, *aliases) if n and n.strip()}, key=len, reverse=True)
+    name_pats = [loose_label_pattern(n) for n in raw_names]
+    colon_labels: list[str] = []
+    for pat in name_pats:
+        colon_labels.append(rf"(?:\[{pat}\]|{pat})(?:\s+\(YOU\)|\s+\(@[\w]+\))?")
+    colon_labels.append("YOU")
+    if bot_username.strip().lstrip("@"):
+        esc_bot = re.escape(bot_username.strip().lstrip("@"))
+        colon_labels.append(rf"@?{esc_bot}")
     text = re.sub(
-        rf"^(?:{'|'.join(labels)})\s*:\s*",
+        rf"^(?:\[\d{{1,2}}:\d{{2}}\]\s*)?(?:{'|'.join(colon_labels)})\s*:\s*",
         "",
         text,
         flags=re.IGNORECASE,
     )
-    text = re.sub(
-        rf"^\[{re.escape(persona_name)}\]\s+",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
+    if name_pats:
+        text = re.sub(
+            rf"^(?:\[\d{{1,2}}:\d{{2}}\]\s*)?\[(?:{'|'.join(name_pats)})\]\s+",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
     while len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
         text = text[1:-1].strip()
     return text.strip()
@@ -140,7 +145,7 @@ class OpenRouterLLMProvider:
             raw = await self._chat(model=self.actor_model,
                 messages=build_actor_messages(ctx, decision), temperature=0.85,
                 max_tokens=180, json_mode=False)
-            reply = clean_actor_reply(raw, ctx.persona.name)
+            reply = clean_actor_reply(raw, ctx.persona.name, ctx.bot_username, ctx.persona.aliases)
             if "forgot json" in reply.lower():
                 return ""
             return reply

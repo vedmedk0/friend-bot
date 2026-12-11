@@ -147,8 +147,8 @@ async def test_handle_message_persists_persona_name_as_mention(tmp_path: Path) -
     await engine.handle_message(message(-1, 1, "Mika, what do you think?"))
 
     stored = storage.get_message_by_id(-1, 1)
-    assert stored is not None and stored.is_bot_mentioned
-    assert fixture.gatekeeper_calls[0].recent_messages[0].is_bot_mentioned
+    assert stored is not None and not stored.is_bot_mentioned
+    assert fixture.gatekeeper_calls[0].recent_messages[0].is_bot_mentioned is False
     storage.close()
 
 

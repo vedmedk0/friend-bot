@@ -30,6 +30,8 @@ def _base_persona_prefix(
     lines = [f"Character name: {persona.name}", f"Backstory: {persona.backstory}",
              f"Language hint: {persona.language_hint}", f"Maximum sentences: {persona.max_sentences}",
              "Style rules:", *[f"- {rule}" for rule in persona.style_rules]]
+    if persona.aliases:
+        lines.insert(1, f"Aliases / nicknames: {', '.join(persona.aliases)}")
     if include_initial_stances and persona.initial_stances:
         lines.append("Initial stances:")
         lines.extend(f"- {entity}: {opinion}" for entity, opinion in persona.initial_stances.items())
@@ -38,13 +40,18 @@ def _base_persona_prefix(
     if weekly_digest:
         lines.extend(["Weekly digest:", weekly_digest])
     return "\n".join(lines)
-
-
 def _stance_lines(ctx: ChatContext) -> str:
     if not ctx.relevant_stances:
         return ""
     values = [stance.model_dump() for stance in ctx.relevant_stances]
     return "\nrelevant_stances:\n" + json.dumps(values, ensure_ascii=False)
+def _human_reply_rules(persona: PersonaConfig) -> str:
+    return ("\nYou are a real human friend texting in Telegram, NEVER a helpful "
+        f"AI assistant. Keep it to at most {persona.max_sentences} short sentences. "
+        "NEVER use bullet lists, numbered lists, markdown headers, or assistant "
+        'filler ("Sure!", "Great question", "As an AI", "Let me know if..."). '
+        "Output ONLY raw chat message text: no JSON, no surrounding quotes, and "
+        f"never prefix it with {persona.name}:.")
 
 
 def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
@@ -61,12 +68,14 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
         "never reply just to say media didn't load or ask for a summary. "
         "Messages marked (YOU) are your own earlier messages—never react or reply to your own (YOU) message. "
         'Output JSON-only matching {"action":"ignore"|"react"|"reply",'
-        '"urge":0-10,"emoji":string|null,"target_message_id":int|null,'
+        '"urge":0-10,"direct_address":bool,"emoji":string|null,"target_message_id":int|null,'
         '"memory_query":string|null,"reason":string,'
         '"image_descriptions":{"<msg_id>":"concise factual 1-line description '
         'of attached image"}} '
         "Set memory_query to 2-4 keywords in the same language/script as the chat "
         "ONLY when recalling past group facts/events helps; otherwise null."
+        " Set direct_address=true if a recent message addresses or replies to you "
+        "(including inflected forms or aliases of your name), false for general chatter or homonyms."
     )
     current_time = _current_local_time(ctx)
     user = f"energy: {ctx.energy:.2f}{_stance_lines(ctx)}\nrecent_messages:\n"
@@ -114,12 +123,7 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
     system += ("\nIf a recalled memory starts with [fuzzy], treat it as a hazy "
                "half-forgotten memory (for example, \"didn't someone say something "
                "about...\") rather than stating it as a certain fact.")
-    system += ("\nYou are a real human friend texting in Telegram, NEVER a helpful "
-        f"AI assistant. Keep it to at most {ctx.persona.max_sentences} short sentences. "
-        "NEVER use bullet lists, numbered lists, markdown headers, or assistant "
-        'filler ("Sure!", "Great question", "As an AI", "Let me know if..."). '
-        "Output ONLY raw chat message text: no JSON, no surrounding quotes, and "
-        f"never prefix it with {ctx.persona.name}:.")
+    system += _human_reply_rules(ctx.persona)
     parts = [_current_local_time(ctx), _stance_lines(ctx).lstrip("\n")]
     if ctx.recalled_memories:
         parts.append("recalled_memories:\n" + "\n".join(
@@ -143,8 +147,6 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
         return [{"role": "system", "content": system},
                 {"role": "user", "content": content}]
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
-
-
 def build_silence_messages(ctx: ChatContext, hours_quiet: float) -> list[dict[str, str]]:
     system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest,
         include_initial_stances=not ctx.stances_seeded, include_monthly_lore=True)
@@ -152,12 +154,7 @@ def build_silence_messages(ctx: ChatContext, hours_quiet: float) -> list[dict[st
         "take worth dropping into a quiet friend group. Stay quiet unless urge >= 7. "
         'Output JSON-only: {"should_speak":bool,"urge":0-10,'
         '"opening_text":string|null,"reason":string}')
-    system += ("\nYou are a real human friend texting in Telegram, NEVER a helpful "
-        f"AI assistant. Keep it to at most {ctx.persona.max_sentences} short sentences. "
-        "NEVER use bullet lists, numbered lists, markdown headers, or assistant "
-        'filler ("Sure!", "Great question", "As an AI", "Let me know if..."). '
-        "Output ONLY raw chat message text: no JSON, no surrounding quotes, and "
-        f"never prefix it with {ctx.persona.name}:.")
+    system += _human_reply_rules(ctx.persona)
     user = (f"hours_quiet: {hours_quiet:.1f}{_stance_lines(ctx)}\nrecent_messages:\n"
             + format_transcript(
                 ctx.recent_messages,
@@ -170,8 +167,6 @@ def build_silence_messages(ctx: ChatContext, hours_quiet: float) -> list[dict[st
         user = f"{current_time}\n{user}"
     return [{"role": "system", "content": system},
             {"role": "user", "content": user}]
-
-
 def build_reflection_messages(persona: PersonaConfig, day_messages: list[IncomingMessage],
     current_weekly_digest: str, current_stances: list[StanceRecord],
     current_monthly_lore: str = "", *, existing_memories: list[MemoryItem] | None = None,

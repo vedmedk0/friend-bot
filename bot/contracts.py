@@ -27,14 +27,10 @@ class IncomingMessage(BaseModel):
     media_transcript: str | None = None
     is_from_bot: bool = False
     forwarded_from: str | None = None
-
-
 class VisualInput(BaseModel):
     model_config = ConfigDict(frozen=True)
     message_id: int
     data_url: str
-
-
 class PersonaConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
     slug: str
@@ -44,6 +40,16 @@ class PersonaConfig(BaseModel):
     max_sentences: int = Field(default=2, ge=1, le=6)
     language_hint: str = "Match the language and slang of the group chat."
     initial_stances: dict[str, str] = Field(default_factory=dict)
+    aliases: list[str] = Field(default_factory=list)
+
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def _clean_aliases(cls, v: object) -> list[str]:
+        if v is None:
+            return []
+        if isinstance(v, list):
+            return [str(item).strip() for item in v if str(item).strip()]
+        return []
 
 
 class StanceRecord(BaseModel):
@@ -52,8 +58,6 @@ class StanceRecord(BaseModel):
     affinity: float = Field(default=0.0, ge=-1.0, le=1.0)
     opinion: str
     flexibility: float = Field(default=0.5, ge=0.0, le=1.0)
-
-
 class MemoryItem(BaseModel):
     id: int | None = None
     text: str
@@ -77,8 +81,6 @@ class ChatContext(BaseModel):
     recalled_memories: list[MemoryItem] = Field(default_factory=list)
     energy: float = Field(default=1.0, ge=0.0, le=1.0)
     visual_inputs: list[VisualInput] = Field(default_factory=list)
-
-
 class GatekeeperDecision(BaseModel):
     action: Literal["ignore", "react", "reply"] = "ignore"
     urge: int = Field(default=0, ge=0, le=10)
@@ -87,6 +89,22 @@ class GatekeeperDecision(BaseModel):
     memory_query: str | None = None
     reason: str = ""
     image_descriptions: dict[int, str] = Field(default_factory=dict)
+    direct_address: bool | None = None
+
+    @field_validator("direct_address", mode="before")
+    @classmethod
+    def _coerce_direct_address(cls, v: object) -> bool | None:
+        if isinstance(v, bool) or v is None:
+            return v
+        if isinstance(v, (int, float)):
+            return bool(v)
+        if isinstance(v, str):
+            low = v.strip().lower()
+            if low in {"true", "1", "yes"}:
+                return True
+            if low in {"false", "0", "no"}:
+                return False
+        return None
 
     @field_validator("urge", mode="before")
     @classmethod
@@ -96,7 +114,6 @@ class GatekeeperDecision(BaseModel):
         if isinstance(v, str) and v.strip():
             return max(0, min(10, round(float(v.strip()))))
         return 0
-
     @field_validator("image_descriptions", mode="before")
     @classmethod
     def _coerce_image_keys(cls, v: object) -> dict[int, str]:
@@ -135,41 +152,26 @@ class NewMemoryCandidate(BaseModel):
     text: str
     salience: float = Field(default=5.0, ge=1.0, le=10.0)
     supersedes_memory_id: int | None = None
-
-
 class NightlyReflectionResult(BaseModel):
     weekly_digest: str
     monthly_lore: str | None = None
     new_memories: list[NewMemoryCandidate] = Field(default_factory=list)
     stance_updates: list[StanceRecord] = Field(default_factory=list)
     reflection_failed: bool = False
-
-
 @runtime_checkable
 class Clock(Protocol):
     def now(self) -> float: ...
-
     async def sleep(self, seconds: float) -> None: ...
 
 
 @runtime_checkable
 class ChatSink(Protocol):
     async def send_typing(self, chat_id: int) -> None: ...
-
-    async def send_text(
-        self,
-        chat_id: int,
-        text: str,
-        reply_to_message_id: int | None = None,
-    ) -> int | None: ...
-
+    async def send_text(self, chat_id: int, text: str, reply_to_message_id: int | None = None) -> int | None: ...
     async def send_reaction(self, chat_id: int, message_id: int, emoji: str) -> None: ...
-
-
 @runtime_checkable
 class MediaFetcher(Protocol):
     async def fetch_image_data_url(self, file_id: str) -> str | None: ...
-
     async def fetch_media_bytes(self, file_id: str) -> bytes | None: ...
 
 
@@ -181,15 +183,8 @@ class AudioTranscriber(Protocol):
 @runtime_checkable
 class LLMProvider(Protocol):
     async def decide_gatekeeper(self, ctx: ChatContext) -> GatekeeperDecision: ...
-
-    async def generate_reply(
-        self, ctx: ChatContext, decision: GatekeeperDecision
-    ) -> str: ...
-
-    async def decide_silence_breaker(
-        self, ctx: ChatContext, hours_quiet: float
-    ) -> SilenceCheckDecision: ...
-
+    async def generate_reply(self, ctx: ChatContext, decision: GatekeeperDecision) -> str: ...
+    async def decide_silence_breaker(self, ctx: ChatContext, hours_quiet: float) -> SilenceCheckDecision: ...
     async def reflect_nightly(self, persona: PersonaConfig, day_messages: list[IncomingMessage],
         current_weekly_digest: str, current_stances: list[StanceRecord], *,
         current_monthly_lore: str = "",
