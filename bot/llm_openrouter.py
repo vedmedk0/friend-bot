@@ -161,15 +161,19 @@ class OpenRouterLLMProvider:
 
     async def reflect_nightly(self, persona: PersonaConfig,
         day_messages: list[IncomingMessage], current_weekly_digest: str,
-        current_stances: list[StanceRecord]) -> NightlyReflectionResult:
+        current_stances: list[StanceRecord], *,
+        current_monthly_lore: str = "") -> NightlyReflectionResult:
         if not day_messages:
             return NightlyReflectionResult(weekly_digest=current_weekly_digest)
         try:
             raw = await self._chat(model=self.actor_model,
                 messages=build_reflection_messages(persona, day_messages,
-                    current_weekly_digest, current_stances),
-                temperature=0.3, max_tokens=700, json_mode=True)
+                    current_weekly_digest, current_stances,
+                    current_monthly_lore=current_monthly_lore),
+                temperature=0.3, max_tokens=1800, json_mode=True)
             return NightlyReflectionResult.model_validate(extract_json_object(raw))
         except HTTP_ERRORS as exc:
             logger.warning("OpenRouter reflection failed closed: %s", exc)
-            return NightlyReflectionResult(weekly_digest=current_weekly_digest)
+            return NightlyReflectionResult(
+                weekly_digest=current_weekly_digest, reflection_failed=True
+            )

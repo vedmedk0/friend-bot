@@ -137,6 +137,7 @@ class NightlyReflectionResult(BaseModel):
     monthly_lore: str | None = None
     new_memories: list[NewMemoryCandidate] = Field(default_factory=list)
     stance_updates: list[StanceRecord] = Field(default_factory=list)
+    reflection_failed: bool = False
 
 
 @runtime_checkable
@@ -190,4 +191,6 @@ class LLMProvider(Protocol):
         day_messages: list[IncomingMessage],
         current_weekly_digest: str,
         current_stances: list[StanceRecord],
+        *,
+        current_monthly_lore: str = "",
     ) -> NightlyReflectionResult: ...

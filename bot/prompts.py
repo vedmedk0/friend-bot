@@ -132,18 +132,23 @@ def build_silence_messages(ctx: ChatContext, hours_quiet: float) -> list[dict[st
 
 
 def build_reflection_messages(persona: PersonaConfig, day_messages: list[IncomingMessage],
-                              current_weekly_digest: str, current_stances: list[StanceRecord]) -> list[dict[str, str]]:
-    system = _base_persona_prefix(persona, "", current_weekly_digest)
+                              current_weekly_digest: str, current_stances: list[StanceRecord],
+                              current_monthly_lore: str = "") -> list[dict[str, str]]:
+    system = _base_persona_prefix(persona, current_monthly_lore, current_weekly_digest)
     system += (
         "\nConsolidate today's chat into neutral 3rd-person weekly_digest (<=350 words, "
         f"referring to {persona.name} by name, never 'I'), optional 3rd-person "
         'monthly_lore, objective 3rd-person atomic new_memories [{"text":...,'
         f'"salience":1-10}}], and subjective stance_updates from {persona.name}\'s '
         '[{"entity":...,"entity_type":"user"|"topic","affinity":-1.0..1.0,'
-        '"opinion":...,"flexibility":0.0..1.0}]. Output JSON-only.'
+        '"opinion":...,"flexibility":0.0..1.0}]. Output JSON-only. '
+        "Set monthly_lore to null unless durable long-term lore changed today; "
+        "if updating, preserve still-relevant facts from existing_monthly_lore."
     )
     stance_text = "\n".join(f"- {s.entity_type}: {s.entity} | affinity={s.affinity:.2f} | opinion={s.opinion} | flexibility={s.flexibility:.2f}" for s in current_stances) or "(no existing stances)"
     user = ("existing_weekly_digest:\n" + current_weekly_digest + "\nexisting_stances:\n"
-            + stance_text + "\nday_messages:\n" + format_transcript(day_messages))
+            + stance_text + "\nexisting_monthly_lore:\n"
+            + (current_monthly_lore or "(none)")
+            + "\nday_messages:\n" + format_transcript(day_messages))
     return [{"role": "system", "content": system},
             {"role": "user", "content": user}]

@@ -60,16 +60,27 @@ class BotJobs:
         now = self.clock.now()
         persona = self.persona_registry.current
         self.memory_store.seed_initial_stances(chat_id, persona, now)
-        self.memory_store.decay_memories(chat_id, now)
         weekly, monthly, last_reflected = self.memory_store.get_digests(chat_id)
         since = last_reflected if last_reflected > 0 else now - 86400.0
         day_messages = self.storage.get_messages_since(chat_id, since)
         if not day_messages:
+            self.memory_store.decay_memories(chat_id, now)
             self.memory_store.save_digests(chat_id, weekly_digest=weekly, monthly_lore=None, reflected_at=now)
             return NightlyReflectionResult(weekly_digest=weekly, monthly_lore=monthly or None)
         stances = self.memory_store.get_all_stances(chat_id, persona.slug)
-        result = await self.llm.reflect_nightly(persona, day_messages, weekly, stances)
-        self.memory_store.save_digests(chat_id, weekly_digest=result.weekly_digest, monthly_lore=result.monthly_lore, reflected_at=now)
+        result = await self.llm.reflect_nightly(
+            persona, day_messages, weekly, stances,
+            current_monthly_lore=monthly,
+        )
+        if result.reflection_failed:
+            logger.warning("Nightly reflection failed for chat %s; leaving messages unreflected", chat_id)
+            return result
+        self.memory_store.decay_memories(chat_id, now)
+        cleaned_monthly = (result.monthly_lore or "").strip() or None
+        self.memory_store.save_digests(
+            chat_id, weekly_digest=result.weekly_digest,
+            monthly_lore=cleaned_monthly, reflected_at=now,
+        )
         for candidate in result.new_memories:
             self.memory_store.add_memory(chat_id, candidate.text, salience=candidate.salience, now=now)
         for stance in result.stance_updates:
@@ -103,8 +114,12 @@ class BotJobs:
             return SilenceCheckDecision(should_speak=False, urge=decision.urge, reason=decision.reason or "urge below silence threshold")
         await self.sink.send_typing(chat_id)
         await self.clock.sleep(min(3.0, max(0.4, len(text) * 0.03)))
-        await self.sink.send_text(chat_id, text)
-        mid = self.storage.next_synthetic_message_id(chat_id)
+        sent_id = await self.sink.send_text(chat_id, text)
+        if sent_id == 0:
+            return SilenceCheckDecision(
+                should_speak=False, urge=decision.urge, reason="send_failed"
+            )
+        mid = sent_id if isinstance(sent_id, int) and sent_id > 0 else self.storage.next_negative_message_id(chat_id)
         outgoing = IncomingMessage(chat_id=chat_id, message_id=mid, user_id=self.bot_user_id, username=self.bot_username, display_name=persona.name, text=text, timestamp=self.clock.now())
         self.storage.save_message(outgoing, is_from_bot=True)
         state = self.policy.get_state(chat_id)
@@ -113,11 +128,24 @@ class BotJobs:
         return decision
 
     async def tick_chat(self, chat_id: int) -> None:
-        now = datetime.fromtimestamp(self.clock.now(), tz=ZoneInfo(self.config.timezone))
-        date = now.strftime("%Y-%m-%d")
-        if now.hour >= self.config.nightly_hour and self._last_nightly_date.get(chat_id) != date:
+        tz = ZoneInfo(self.config.timezone)
+        now_dt = datetime.fromtimestamp(self.clock.now(), tz=tz)
+        date = now_dt.strftime("%Y-%m-%d")
+        _, _, last_reflected_ts = self.memory_store.get_digests(chat_id)
+        last_reflected_date = (
+            datetime.fromtimestamp(last_reflected_ts, tz=tz).strftime("%Y-%m-%d")
+            if last_reflected_ts > 0
+            else ""
+        )
+        if (
+            now_dt.hour >= self.config.nightly_hour
+            and self._last_nightly_date.get(chat_id) != date
+            and last_reflected_date != date
+        ):
             self._last_nightly_date[chat_id] = date
-            await self.run_nightly_consolidation(chat_id)
+            result = await self.run_nightly_consolidation(chat_id)
+            if result.reflection_failed:
+                self._last_nightly_date.pop(chat_id, None)
         await self.check_silence_breaker(chat_id)
 
     def start_background(self, chat_ids: Iterable[int]) -> None:

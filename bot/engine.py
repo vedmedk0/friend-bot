@@ -26,7 +26,6 @@ class BotEngine:
         self.media_fetcher = media_fetcher
         self.transcriber = transcriber
         self._timers: dict[int, asyncio.Task[None]] = {}
-        self._bot_sequences: dict[int, int] = {}
     async def enqueue_message(self, msg: IncomingMessage) -> GatekeeperDecision | None:
         if not self.storage.save_message(msg, is_from_bot=False): return None
         now = self.clock.now()
@@ -131,8 +130,7 @@ class BotEngine:
                 if isinstance(sent_id, int) and sent_id > 0:
                     msg_id = sent_id
                 else:
-                    msg_id = -(self._bot_sequences.get(chat_id, 0) + 1)
-                    self._bot_sequences[chat_id] = -msg_id
+                    msg_id = self.storage.next_negative_message_id(chat_id)
                 bot_msg = IncomingMessage(chat_id=chat_id, message_id=msg_id, user_id=self.bot_user_id, username=self.bot_username, display_name=ctx.persona.name, text=text, timestamp=self.clock.now(), reply_to_message_id=valid_target)
                 self.storage.save_message(bot_msg, is_from_bot=True)
     async def aclose(self) -> None:

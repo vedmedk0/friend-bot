@@ -85,6 +85,8 @@ class DummyLLMProvider:
         day_messages: list[IncomingMessage],
         current_weekly_digest: str,
         current_stances: list[StanceRecord],
+        *,
+        current_monthly_lore: str = "",
     ) -> NightlyReflectionResult:
         return NightlyReflectionResult(
             weekly_digest=current_weekly_digest
@@ -134,6 +136,8 @@ class FixtureLLMProvider:
         day_messages: list[IncomingMessage],
         current_weekly_digest: str,
         current_stances: list[StanceRecord],
+        *,
+        current_monthly_lore: str = "",
     ) -> NightlyReflectionResult:
         if self._reflections:
             return self._reflections.popleft()
