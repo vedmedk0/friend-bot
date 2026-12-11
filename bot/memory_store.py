@@ -24,9 +24,10 @@ class MemoryStore:
         self._conn.executescript("""
 CREATE TABLE IF NOT EXISTS digests(chat_id INTEGER PRIMARY KEY, weekly_digest TEXT NOT NULL DEFAULT '', monthly_lore TEXT NOT NULL DEFAULT '', last_reflected_at REAL NOT NULL DEFAULT 0.0);
 CREATE TABLE IF NOT EXISTS stances(chat_id INTEGER NOT NULL, persona_slug TEXT NOT NULL, entity TEXT NOT NULL, entity_type TEXT NOT NULL DEFAULT 'topic', affinity REAL NOT NULL DEFAULT 0.0, opinion TEXT NOT NULL, flexibility REAL NOT NULL DEFAULT 0.5, updated_at REAL NOT NULL DEFAULT 0.0, PRIMARY KEY(chat_id,persona_slug,entity));
-CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, text TEXT NOT NULL, salience REAL NOT NULL DEFAULT 5.0, created_at REAL NOT NULL, last_recalled_at REAL NOT NULL, recall_count INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, text TEXT NOT NULL, salience REAL NOT NULL DEFAULT 5.0, peak_salience REAL NOT NULL DEFAULT 5.0, created_at REAL NOT NULL, last_recalled_at REAL NOT NULL, last_decayed_at REAL NOT NULL DEFAULT 0.0, recall_count INTEGER NOT NULL DEFAULT 0);
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEXED);
 """)
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_chat ON memories(chat_id)")
 
     def get_digests(self, chat_id: int) -> tuple[str, str, float]:
         row = self._conn.execute("SELECT * FROM digests WHERE chat_id=?", (chat_id,)).fetchone()
@@ -65,7 +66,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
         text = " ".join(msg.text.lower() for msg in recent_messages)
         speakers = {value.lower().lstrip("@") for msg in recent_messages for value in (msg.username, msg.display_name) if value}
         all_stances = self.get_all_stances(chat_id, persona_slug)
-        matched = [stance for stance in all_stances if stance.entity in speakers or stance.entity in text]
+        matched = [stance for stance in all_stances if stance.entity in speakers or re.search(rf"\b{re.escape(stance.entity)}\b", text)]
         if len(matched) < limit:
             for stance in (s for s in all_stances if s.entity_type == "user"):
                 if stance not in matched:
@@ -76,7 +77,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
 
     def add_memory(self, chat_id: int, text: str, *, salience: float = 5.0, now: float) -> MemoryItem:
         salience = max(0.0, min(10.0, salience))
-        cursor = self._conn.execute("INSERT INTO memories(chat_id,text,salience,created_at,last_recalled_at,recall_count) VALUES(?,?,?,?,?,0)", (chat_id, text, salience, now, now))
+        cursor = self._conn.execute("INSERT INTO memories(chat_id,text,salience,peak_salience,created_at,last_recalled_at,last_decayed_at,recall_count) VALUES(?,?,?,?,?,?,?,0)", (chat_id, text, salience, salience, now, now, now))
         rowid = int(cursor.lastrowid)
         self._conn.execute("INSERT INTO memories_fts(rowid,text,chat_id) VALUES(?,?,?)", (rowid, text, str(chat_id)))
         self._conn.commit()
@@ -94,7 +95,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
         rows = self._conn.execute(sql, (fts_q, chat_id, limit)).fetchall()
         if touch and rows:
             for row in rows:
-                self._conn.execute("UPDATE memories SET recall_count=recall_count+1,last_recalled_at=?,salience=MIN(10.0,salience+0.3) WHERE id=?", (now, row["id"]))
+                self._conn.execute("UPDATE memories SET recall_count=recall_count+1,last_recalled_at=?,salience=MIN(10.0,salience+0.3),peak_salience=MAX(peak_salience,MIN(10.0,salience+0.3)) WHERE id=?", (now, row["id"]))
             self._conn.commit()
             return [MemoryItem(id=row["id"], text=row["text"], salience=min(10.0, float(row["salience"]) + 0.3), created_at=float(row["created_at"]), last_recalled_at=now, recall_count=int(row["recall_count"]) + 1) for row in rows]
         return [MemoryItem.model_validate(dict(row)) for row in rows]
@@ -103,12 +104,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
         deleted = blurred = 0
         rows = self._conn.execute("SELECT * FROM memories WHERE chat_id=?", (chat_id,)).fetchall()
         for row in rows:
-            days_idle = max(0.0, (now - float(row["last_recalled_at"])) / 86400.0)
+            anchor = max(float(row["last_recalled_at"]), float(row["last_decayed_at"]))
+            days_idle = max(0.0, (now - anchor) / 86400.0)
             if days_idle <= 0:
                 continue
             half_life = 14.0 * (1.0 + 0.5 * int(row["recall_count"]))
             salience = round(float(row["salience"]) * math.exp(-(math.log(2.0) / half_life) * days_idle), 3)
-            if float(row["salience"]) >= 8.5 and int(row["recall_count"]) >= 3:
+            if float(row["peak_salience"]) >= 8.5 and int(row["recall_count"]) >= 3:
                 salience = max(5.0, salience)
             if salience < delete_below:
                 self._conn.execute("DELETE FROM memories WHERE id=?", (row["id"],))
@@ -118,11 +120,18 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
                 text = str(row["text"])
                 if not text.startswith("[fuzzy] "):
                     text = "[fuzzy] " + text
-                    self._conn.execute("DELETE FROM memories_fts WHERE rowid=?", (row["id"],))
-                    self._conn.execute("INSERT INTO memories_fts(rowid,text,chat_id) VALUES(?,?,?)", (row["id"], text, str(chat_id)))
                     blurred += 1
-                self._conn.execute("UPDATE memories SET text=?,salience=?,last_recalled_at=? WHERE id=?", (text, salience, now, row["id"]))
+                self._conn.execute("UPDATE memories SET text=?,salience=?,last_decayed_at=? WHERE id=?", (text, salience, now, row["id"]))
             else:
-                self._conn.execute("UPDATE memories SET salience=?,last_recalled_at=? WHERE id=?", (salience, now, row["id"]))
+                self._conn.execute("UPDATE memories SET salience=?,last_decayed_at=? WHERE id=?", (salience, now, row["id"]))
         self._conn.commit()
         return deleted, blurred
+
+    def clear_chat_state(self, chat_id: int, *, persona_slug: str | None = None, shared_lore: bool = False) -> None:
+        if persona_slug:
+            self._conn.execute("DELETE FROM stances WHERE chat_id=? AND persona_slug=?", (chat_id, persona_slug))
+        if shared_lore:
+            self._conn.execute("DELETE FROM memories_fts WHERE rowid IN (SELECT id FROM memories WHERE chat_id=?)", (chat_id,))
+            self._conn.execute("DELETE FROM memories WHERE chat_id=?", (chat_id,))
+            self._conn.execute("DELETE FROM digests WHERE chat_id=?", (chat_id,))
+        self._conn.commit()

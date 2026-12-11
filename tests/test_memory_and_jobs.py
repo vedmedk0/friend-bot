@@ -61,6 +61,77 @@ def test_forgetting_curve_blurs_and_deletes(tmp_path: Path) -> None:
     storage.close()
 
 
+def test_decay_keeps_core_floor_and_recall_time(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "core-decay.db")
+    store = MemoryStore(storage.conn)
+    memory = store.add_memory(1, "core memory", salience=8.6, now=100.0)
+    storage.conn.execute("UPDATE memories SET recall_count=3 WHERE id=?", (memory.id,))
+    first_decay = 100.0 + 2 * 3600
+    store.decay_memories(1, first_decay)
+    for day in range(1, 201):
+        store.decay_memories(1, first_decay + day * 86400)
+
+    row = storage.conn.execute("SELECT * FROM memories WHERE id=?", (memory.id,)).fetchone()
+    assert row["salience"] >= 5.0
+    assert row["peak_salience"] == pytest.approx(8.6)
+    assert row["last_recalled_at"] == 100.0
+    assert row["last_decayed_at"] == first_decay + 200 * 86400
+    storage.close()
+
+
+def test_blurred_memory_does_not_add_fuzzy_fts_term(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "blurred-fts.db")
+    store = MemoryStore(storage.conn)
+    store.add_memory(1, "turtle crossed the garden", salience=3.6, now=100.0)
+    store.decay_memories(1, 100.0 + 14 * 86400)
+
+    assert store.recall_memories(1, "fuzzy", now=100.0) == []
+    recalled = store.recall_memories(1, "turtle", now=100.0, touch=False)
+    assert recalled and recalled[0].text.startswith("[fuzzy] ")
+    storage.close()
+
+
+def test_stance_topic_matches_word_boundaries(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "stance-boundaries.db")
+    store = MemoryStore(storage.conn)
+    store.apply_stance_update(1, "default", StanceRecord(entity="ai", opinion="AI", affinity=0.1), 1.0)
+    store.apply_stance_update(1, "default", StanceRecord(entity="go", opinion="Go", affinity=0.1), 1.0)
+
+    assert store.get_relevant_stances(1, "default", [msg(1, 1, "wait, said we're going", 2.0)]) == []
+    matched = store.get_relevant_stances(1, "default", [msg(1, 2, "AI and Go", 3.0)])
+    assert {stance.entity for stance in matched} == {"ai", "go"}
+    storage.close()
+
+
+def test_memory_schema_includes_decay_fields_and_chat_index(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "memory-schema.db")
+    MemoryStore(storage.conn)
+    columns = {row["name"] for row in storage.conn.execute("PRAGMA table_info(memories)")}
+    indexes = {row["name"] for row in storage.conn.execute("PRAGMA index_list(memories)")}
+    assert {"peak_salience", "last_decayed_at"} <= columns
+    assert "idx_memories_chat" in indexes
+    storage.close()
+
+
+def test_clear_chat_state_can_clear_persona_or_shared_lore(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "clear-memory.db")
+    store = MemoryStore(storage.conn)
+    for persona in ("default", "cynic"):
+        store.apply_stance_update(1, persona, StanceRecord(entity="sam", opinion=persona), 1.0)
+    store.add_memory(1, "shared fact", now=1.0)
+    store.save_digests(1, weekly_digest="weekly", monthly_lore="lore", reflected_at=1.0)
+
+    store.clear_chat_state(1, persona_slug="default")
+    assert store.get_all_stances(1, "default") == []
+    assert store.get_all_stances(1, "cynic")
+    assert store.get_all_memories(1)
+    store.clear_chat_state(1, shared_lore=True)
+    assert store.get_all_memories(1) == []
+    assert store.get_digests(1) == ("", "", 0.0)
+    assert store.get_all_stances(1, "cynic")
+    storage.close()
+
+
 def test_stance_drift_and_persona_isolation(tmp_path: Path) -> None:
     storage = SQLiteStorage(tmp_path / "stances.db")
     store = MemoryStore(storage.conn)
