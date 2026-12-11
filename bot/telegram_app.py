@@ -9,6 +9,7 @@ from bot.config import AppConfig, ConfigError, load_config
 from bot.contracts import LLMProvider
 from bot.engine import BotEngine
 from bot.llm_dummy import DummyLLMProvider, FixtureLLMProvider
+from bot.llm_openrouter import OpenRouterLLMProvider
 from bot.persona import PersonaError, PersonaRegistry
 from bot.storage import SQLiteStorage
 from bot.telegram_io import TelegramSink, map_telegram_message, parse_bot_command
@@ -103,7 +104,14 @@ def create_llm_provider(config: AppConfig) -> LLMProvider:
         return DummyLLMProvider()
     if config.llm_mode == "fixture":
         return FixtureLLMProvider()
-    raise NotImplementedError("OpenRouter provider will be wired in Stage 5")
+    if config.llm_mode == "openrouter":
+        return OpenRouterLLMProvider(
+            api_key=config.openrouter_api_key,
+            base_url=config.openrouter_base_url,
+            gatekeeper_model=config.openrouter_gatekeeper_model,
+            actor_model=config.openrouter_actor_model,
+        )
+    raise NotImplementedError("Unknown LLM mode")
 
 
 async def run_polling(config: AppConfig | None = None) -> None:
@@ -115,17 +123,23 @@ async def run_polling(config: AppConfig | None = None) -> None:
     personas = PersonaRegistry(cfg.personas_dir, cfg.default_persona)
     llm = create_llm_provider(cfg)
     bot = Bot(token=cfg.tg_bot_token)
-    sink = TelegramSink(bot)
-    clock = SystemClock()
-    me = await bot.get_me()
-    bot_username = me.username or cfg.bot_username
-    engine = BotEngine(storage, personas, llm, sink, clock, bot_user_id=me.id, bot_username=bot_username, auto_schedule=True)
-    app = TelegramApp(cfg, engine, personas, me.id, bot_username)
-    dp = build_dispatcher(app)
+    engine: BotEngine | None = None
     try:
+        me = await bot.get_me()
+        bot_username = me.username or cfg.bot_username
+        engine = BotEngine(
+            storage, personas, llm, TelegramSink(bot), SystemClock(),
+            bot_user_id=me.id, bot_username=bot_username, auto_schedule=True,
+        )
+        app = TelegramApp(cfg, engine, personas, me.id, bot_username)
+        dp = build_dispatcher(app)
         await dp.start_polling(bot, drop_pending_updates=True)
     finally:
-        await engine.aclose()
+        if engine is not None:
+            await engine.aclose()
+        aclose_llm = getattr(llm, "aclose", None)
+        if callable(aclose_llm):
+            await aclose_llm()
         storage.close()
         await bot.session.close()
 

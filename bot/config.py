@@ -59,14 +59,15 @@ def load_config(
     if llm_mode not in {"dummy", "fixture", "openrouter"}:
         raise ConfigError(f"invalid LLM_MODE: {llm_mode}")
 
-    api_key = values.get("OPENROUTER_API_KEY", "")
+    token = values.get("TG_BOT_TOKEN", "").strip().strip('"').strip("'").strip()
+    api_key = values.get("OPENROUTER_API_KEY", "").strip().strip('"').strip("'").strip()
     if llm_mode == "openrouter" and api_key in {"", "sk-or-v1-replace_me"}:
         raise ConfigError("OPENROUTER_API_KEY is required when LLM_MODE=openrouter")
 
     username = values.get("BOT_USERNAME", "friend_dev_bot").lstrip("@")
     return AppConfig(
         llm_mode=llm_mode,
-        tg_bot_token=values.get("TG_BOT_TOKEN", ""),
+        tg_bot_token=token,
         allowed_chat_ids=_integer_set(values.get("ALLOWED_CHAT_IDS"), "ALLOWED_CHAT_IDS"),
         admin_user_ids=_integer_set(values.get("ADMIN_USER_IDS"), "ADMIN_USER_IDS"),
         openrouter_api_key=api_key,

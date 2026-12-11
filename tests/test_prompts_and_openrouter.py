@@ -1,0 +1,198 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from bot.config import AppConfig, load_config
+from bot.contracts import (
+    ChatContext,
+    GatekeeperDecision,
+    IncomingMessage,
+    LLMProvider,
+    PersonaConfig,
+    StanceRecord,
+)
+from bot.llm_openrouter import OpenRouterLLMProvider
+from bot.prompts import build_actor_messages, build_gatekeeper_messages
+from bot.telegram_app import create_llm_provider, run_polling
+
+
+def persona() -> PersonaConfig:
+    return PersonaConfig(
+        slug="mika",
+        name="Mika",
+        backstory="A sarcastic Helsinki friend.",
+        style_rules=["Be brief", "Be playful"],
+        max_sentences=2,
+        initial_stances={"sauna": "good"},
+    )
+
+
+def message(index: int, text: str = "hello") -> IncomingMessage:
+    return IncomingMessage(
+        chat_id=-1,
+        message_id=index,
+        user_id=index,
+        username="alex",
+        display_name="Alex",
+        text=text,
+        timestamp=float(index),
+    )
+
+
+def context(count: int, energy: float) -> ChatContext:
+    stance = StanceRecord(entity="sauna", opinion="important", affinity=0.8)
+    return ChatContext(
+        chat_id=-1,
+        persona=persona(),
+        recent_messages=[message(i, f"message {i}") for i in range(1, count + 1)],
+        weekly_digest="weekly",
+        monthly_lore="monthly",
+        relevant_stances=[stance] if count > 2 else [],
+        energy=energy,
+    )
+
+
+def test_static_system_prefix_identical_across_turns() -> None:
+    ctx1 = context(2, 1.0)
+    ctx2 = context(5, 0.4)
+    decision = GatekeeperDecision(action="reply", urge=8, reason="addressed")
+    gate1 = build_gatekeeper_messages(ctx1)
+    gate2 = build_gatekeeper_messages(ctx2)
+    actor1 = build_actor_messages(ctx1, decision)
+    actor2 = build_actor_messages(ctx2, decision)
+    assert gate1[0]["content"] == gate2[0]["content"]
+    assert actor1[0]["content"] == actor2[0]["content"]
+    assert "message 5" in gate2[1]["content"]
+    assert "energy: 0.40" in gate2[1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_gatekeeper_parses_fenced_json_and_filters_emojis() -> None:
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            content = '```json\n{"action":"react","urge":8,"emoji":"❤️",'
+            content += '"target_message_id":5,"reason":"nice"}\n```'
+        else:
+            content = '{"action":"react","urge":8,"emoji":"💀","reason":"skull"}'
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": content}}]},
+        )
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterLLMProvider(
+        api_key="secret", http_client=async_client
+    )
+    assert isinstance(provider, LLMProvider)
+    ctx = context(2, 1.0)
+    decision = await provider.decide_gatekeeper(ctx)
+    assert decision.action == "react"
+    assert decision.emoji == "❤"
+    assert requests[0].headers["Authorization"] == "Bearer secret"
+    assert json.loads(requests[0].content)["model"] == "deepseek/deepseek-v4.1-flash-1017"
+    dropped = await provider.decide_gatekeeper(ctx)
+    assert dropped.action == "ignore"
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_actor_reply_cleans_quotes_and_speaker_prefix() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        content = "\"Mika: no way i'm paying 14 euros for that\""
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": content}}]},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterLLMProvider(api_key="key", http_client=client)
+    reply = await provider.generate_reply(
+        context(2, 1.0),
+        GatekeeperDecision(action="reply", urge=8, reason="addressed"),
+    )
+    assert reply == "no way i'm paying 14 euros for that"
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_on_402_and_garbage_output() -> None:
+    call = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call
+        call += 1
+        if call == 1:
+            return httpx.Response(402, json={"error": "spend cap"})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "sorry i forgot json"}}]},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterLLMProvider(api_key="key", http_client=client)
+    ctx = context(2, 1.0)
+    assert (await provider.decide_gatekeeper(ctx)).action == "ignore"
+    assert await provider.generate_reply(
+        ctx, GatekeeperDecision(action="reply", urge=8)
+    ) == ""
+    silence = await provider.decide_silence_breaker(ctx, 13.0)
+    assert silence.should_speak is False
+    reflection = await provider.reflect_nightly(
+        ctx.persona, ctx.recent_messages, "existing digest", []
+    )
+    assert reflection.weekly_digest == "existing digest"
+    await provider.aclose()
+
+
+def test_config_strips_quotes_and_create_provider() -> None:
+    config = load_config(
+        environ={
+            "TG_BOT_TOKEN": ' "123:abc" ',
+            "LLM_MODE": "openrouter",
+            "OPENROUTER_API_KEY": "'sk-or-v1-realkey'",
+        },
+        env_file=None,
+    )
+    assert config.tg_bot_token == "123:abc"
+    assert config.openrouter_api_key == "sk-or-v1-realkey"
+    provider = create_llm_provider(config)
+    assert isinstance(provider, OpenRouterLLMProvider)
+
+
+@pytest.mark.asyncio
+async def test_run_polling_closes_session_on_401(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instances = []
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class FakeBot:
+        def __init__(self, token: str) -> None:
+            self.session = FakeSession()
+            instances.append(self)
+
+        async def get_me(self) -> SimpleNamespace:
+            raise RuntimeError("unauthorized")
+
+    monkeypatch.setattr("bot.telegram_app.Bot", FakeBot)
+    config = AppConfig(
+        llm_mode="openrouter",
+        tg_bot_token="123:abc",
+        openrouter_api_key="sk-or-v1-realkey",
+        db_path=Path(":memory:"),
+    )
+    with pytest.raises(RuntimeError, match="unauthorized"):
+        await run_polling(config)
+    assert instances[0].session.closed is True
