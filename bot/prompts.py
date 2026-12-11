@@ -141,7 +141,13 @@ def build_silence_messages(ctx: ChatContext, hours_quiet: float) -> list[dict[st
         "take worth dropping into a quiet friend group. Stay quiet unless urge >= 7. "
         'Output JSON-only: {"should_speak":bool,"urge":0-10,'
         '"opening_text":string|null,"reason":string}')
-    user = (f"hours_quiet: {hours_quiet:.1f}\nrecent_messages:\n"
+    system += ("\nYou are a real human friend texting in Telegram, NEVER a helpful "
+        f"AI assistant. Keep it to at most {ctx.persona.max_sentences} short sentences. "
+        "NEVER use bullet lists, numbered lists, markdown headers, or assistant "
+        'filler ("Sure!", "Great question", "As an AI", "Let me know if..."). '
+        "Output ONLY raw chat message text: no JSON, no surrounding quotes, and "
+        f"never prefix it with {ctx.persona.name}:.")
+    user = (f"hours_quiet: {hours_quiet:.1f}{_stance_lines(ctx)}\nrecent_messages:\n"
             + format_transcript(
                 ctx.recent_messages,
                 persona_name=ctx.persona.name,

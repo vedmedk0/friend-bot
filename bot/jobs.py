@@ -16,6 +16,7 @@ from bot.contracts import (
     NightlyReflectionResult,
     SilenceCheckDecision,
 )
+from bot.llm_openrouter import clean_actor_reply
 from bot.memory_store import MemoryStore
 from bot.persona import PersonaRegistry
 from bot.policy import SocialPolicy
@@ -109,7 +110,7 @@ class BotJobs:
         ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.config.timezone, now_ts=now, recent_messages=recent, weekly_digest=weekly, monthly_lore=monthly, relevant_stances=stances, energy=self.policy.current_energy(chat_id, now))
         decision = await self.llm.decide_silence_breaker(ctx, hours_quiet)
         self._next_quiet_target[chat_id] = self._rng.uniform(self.config.min_quiet_hours, self.config.max_quiet_hours)
-        text = (decision.opening_text or "").strip()
+        text = clean_actor_reply(decision.opening_text or "", persona.name, self.bot_username)
         if not decision.should_speak or decision.urge < self.config.min_silence_urge or not text:
             return SilenceCheckDecision(should_speak=False, urge=decision.urge, reason=decision.reason or "urge below silence threshold")
         await self.sink.send_typing(chat_id)

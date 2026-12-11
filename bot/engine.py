@@ -149,6 +149,11 @@ class BotEngine:
         return decision
     async def _execute(self, chat_id: int, ctx: ChatContext, decision: GatekeeperDecision, target: int | None) -> None:
         valid_target = target if target is not None and target > 0 else None
+        if valid_target is not None and self.storage.is_bot_message(chat_id, valid_target):
+            if decision.action == "react":
+                return
+            if decision.action == "reply":
+                valid_target = None
         if decision.action == "react" and decision.emoji and valid_target is not None:
             await self.sink.send_reaction(chat_id, valid_target, decision.emoji)
         elif decision.action == "reply":
@@ -160,18 +165,25 @@ class BotEngine:
                     chat_id, query, now=self.clock.now(), limit=4
                 )
                 ctx = ctx.model_copy(update={"recalled_memories": recalled})
-            await self.sink.send_typing(chat_id)
             text = (await self.llm.generate_reply(ctx, decision)).strip()
-            if text:
-                await self.clock.sleep(min(3.0, max(0.4, len(text) * 0.03)))
-                sent_id = await self.sink.send_text(chat_id, text, reply_to_message_id=valid_target)
-                if sent_id == 0: return
-                if isinstance(sent_id, int) and sent_id > 0:
-                    msg_id = sent_id
-                else:
-                    msg_id = self.storage.next_negative_message_id(chat_id)
-                bot_msg = IncomingMessage(chat_id=chat_id, message_id=msg_id, user_id=self.bot_user_id, username=self.bot_username, display_name=ctx.persona.name, text=text, timestamp=self.clock.now(), reply_to_message_id=valid_target)
-                self.storage.save_message(bot_msg, is_from_bot=True)
+            if not text:
+                return
+            await self.sink.send_typing(chat_id)
+            await self.clock.sleep(min(3.0, max(0.4, len(text) * 0.03)))
+            latest_rows = self.storage.get_recent_messages(chat_id, 1)
+            latest_id = latest_rows[-1].message_id if latest_rows else None
+            reply_target: int | None = None
+            if valid_target is not None and latest_id is not None and valid_target != latest_id:
+                reply_target = valid_target
+            sent_id = await self.sink.send_text(chat_id, text, reply_to_message_id=reply_target)
+            if sent_id == 0:
+                return
+            if isinstance(sent_id, int) and sent_id > 0:
+                msg_id = sent_id
+            else:
+                msg_id = self.storage.next_negative_message_id(chat_id)
+            bot_msg = IncomingMessage(chat_id=chat_id, message_id=msg_id, user_id=self.bot_user_id, username=self.bot_username, display_name=ctx.persona.name, text=text, timestamp=self.clock.now(), reply_to_message_id=reply_target)
+            self.storage.save_message(bot_msg, is_from_bot=True)
     async def aclose(self) -> None:
         tasks = list(self._timers.values())
         self._timers.clear()

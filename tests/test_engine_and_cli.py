@@ -62,8 +62,54 @@ async def test_dummy_engine_flows(tmp_path: Path) -> None:
     assert decision.action == "reply"
     assert [event["type"] for event in sink.events[-2:]] == ["typing", "text"]
     assert "[Mika/dummy]" in str(sink.events[-1]["text"])
+    assert sink.events[-1]["reply_to"] is None
     assert len(clock.sleep_history) == 1
     assert storage.count_messages(-1) == 4
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_reply_emits_no_typing_or_text(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "empty-reply.db")
+    sink = ConsoleSink(printer=lambda _line: None)
+    engine = BotEngine(
+        storage,
+        PersonaRegistry(Path("personas")),
+        FixtureLLMProvider(
+            decisions=[GatekeeperDecision(action="reply", urge=9)],
+            replies=["  "],
+        ),
+        sink,
+        FakeClock(initial_time=100.0),
+    )
+
+    await engine.handle_message(message(-1, 1, "say something?"))
+
+    assert sink.events == []
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_quote_reply_only_for_non_latest_target(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "smart-quote.db")
+    sink = ConsoleSink(printer=lambda _line: None)
+    engine = BotEngine(
+        storage,
+        PersonaRegistry(Path("personas")),
+        FixtureLLMProvider(
+            decisions=[GatekeeperDecision(action="reply", urge=9, target_message_id=1)],
+            replies=["latest reply"],
+        ),
+        sink,
+        FakeClock(initial_time=100.0),
+    )
+    storage.save_message(message(-1, 1, "first"))
+    storage.save_message(message(-1, 2, "second"))
+
+    await engine.handle_message(message(-1, 3, "hello?"))
+
+    text_events = [event for event in sink.events if event["type"] == "text"]
+    assert text_events[-1]["reply_to"] == 1
     storage.close()
 
 

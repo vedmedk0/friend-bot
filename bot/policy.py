@@ -95,9 +95,15 @@ class SocialPolicy:
             state.energy = round(max(0.0, energy - self.config.react_energy_cost), 4)
             return decision.model_copy(update={"emoji": valid_emoji})
         if energy < self.config.min_reply_energy:
-            if hard_trigger and energy >= self.config.min_react_energy:
+            if hard_trigger and valid_emoji is not None and energy >= self.config.min_react_energy:
                 state.energy = round(max(0.0, energy - self.config.react_energy_cost), 4)
-                return GatekeeperDecision(action="react", urge=decision.urge, emoji=valid_emoji or "👍", target_message_id=decision.target_message_id, reason="exhausted: downgraded reply to reaction")
+                return GatekeeperDecision(
+                    action="react",
+                    urge=decision.urge,
+                    emoji=valid_emoji,
+                    target_message_id=decision.target_message_id,
+                    reason="exhausted: downgraded reply to reaction",
+                )
             return GatekeeperDecision(action="ignore", urge=decision.urge, target_message_id=decision.target_message_id, reason="exhausted: cooling down")
         base = self.config.base_direct_reply_urge if hard_trigger else self.config.base_chatter_reply_urge
         required = min(10, base + round((1.0 - energy) * 5))

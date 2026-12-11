@@ -132,7 +132,7 @@ async def test_energy_exhaustion_downgrades_replies_and_recovers(
 ) -> None:
     llm = DummyLLMProvider()
     clock = FakeClock(initial_time=0.0)
-    engine, storage, sink = engine_for(tmp_path, llm, clock)
+    engine, storage, _sink = engine_for(tmp_path, llm, clock)
     decisions = []
     for index in range(1, 6):
         clock.advance(1.0 if index > 1 else 0.0)
@@ -152,11 +152,10 @@ async def test_energy_exhaustion_downgrades_replies_and_recovers(
         "reply",
         "reply",
     ]
-    assert decisions[3].action == "react"
-    assert decisions[3].emoji == "👍"
+    assert decisions[3].action == "ignore"
+    assert decisions[3].emoji is None
     assert decisions[4].action == "ignore"
-    assert sink.events[-1]["type"] == "reaction"
-    assert engine.policy.get_state(-1).energy < 0.01
+    assert engine.policy.get_state(-1).energy < 0.20
     clock.advance(600.0)
     decision = await engine.enqueue_message(
         message(-1, 6, "@bot still there?", clock.now(), mentioned=True)
