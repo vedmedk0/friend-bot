@@ -99,7 +99,7 @@ async def test_cli_end_to_end(tmp_path: Path) -> None:
     assert await session.process_line("/flush") is True
     assert sink.events[-1]["type"] == "reaction"
     assert await session.process_line("/persona cynic") is True
-    assert personas.current.name == "Riku"
+    assert personas.get_for_chat(-1001).name == "Riku"
     assert await session.process_line("maria: you coming @bot?") is True
     assert sink.events[-1]["type"] == "text"
     assert str(sink.events[-1]["text"]).startswith("[Riku/dummy]")

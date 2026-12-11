@@ -26,10 +26,13 @@ class BotEngine:
         self.media_fetcher = media_fetcher
         self.transcriber = transcriber
         self._timers: dict[int, asyncio.Task[None]] = {}
+        self._flush_locks: dict[int, asyncio.Lock] = {}
+
     async def enqueue_message(self, msg: IncomingMessage) -> GatekeeperDecision | None:
         if not self.storage.save_message(msg, is_from_bot=False): return None
         now = self.clock.now()
-        hard = self.policy.detect_hard_trigger(msg, self.persona_registry.current.name, self.bot_username)
+        persona = self.persona_registry.get_for_chat(msg.chat_id)
+        hard = self.policy.detect_hard_trigger(msg, persona.name, self.bot_username)
         self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
         if self.policy.is_due(msg.chat_id, now):
             self._cancel_timer(msg.chat_id)
@@ -64,11 +67,26 @@ class BotEngine:
         if not self.storage.save_message(msg, is_from_bot=False):
             return GatekeeperDecision(action="ignore", urge=0, reason="duplicate message")
         now = self.clock.now()
-        hard = self.policy.detect_hard_trigger(msg, self.persona_registry.current.name, self.bot_username)
+        persona = self.persona_registry.get_for_chat(msg.chat_id)
+        hard = self.policy.detect_hard_trigger(msg, persona.name, self.bot_username)
         self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
         return await self.flush_chat(msg.chat_id, force=True)
     async def flush_chat(self, chat_id: int, *, force: bool = False) -> GatekeeperDecision:
         self._cancel_timer(chat_id)
+        lock = self._flush_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            decision = await self._flush_chat_locked(chat_id, force=force)
+            if (
+                self.auto_schedule
+                and self.policy.get_state(chat_id).pending_count > 0
+                and chat_id not in self._timers
+            ):
+                self._timers[chat_id] = asyncio.create_task(self._timer_loop(chat_id))
+            return decision
+
+    async def _flush_chat_locked(
+        self, chat_id: int, *, force: bool = False
+    ) -> GatekeeperDecision:
         state = self.policy.get_state(chat_id)
         if state.pending_count == 0 and not force:
             return GatekeeperDecision(action="ignore", urge=0, reason="nothing pending")
@@ -80,7 +98,7 @@ class BotEngine:
                 self.policy.clear_batch(chat_id)
                 return GatekeeperDecision(action="ignore", urge=0, reason=reason)
         self.policy.clear_batch(chat_id)
-        persona = self.persona_registry.current
+        persona = self.persona_registry.get_for_chat(chat_id)
         recent = self.storage.get_recent_messages(chat_id, self.context_limit)
         if recent:
             latest = recent[-1]

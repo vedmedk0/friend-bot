@@ -148,13 +148,28 @@ async def test_admin_persona_hot_swap_and_other_bot_command_ignored(tmp_path: Pa
     assert personas.current.slug == "default"
     result = await app.handle_tg_message(tg_message(-100999, 2, 42, "/persona@friend_dev_bot cynic"))
     assert result == "persona"
-    assert personas.current.slug == "cynic"
-    assert personas.current.name == "Riku"
+    assert personas.get_for_chat(-100999).slug == "cynic"
+    assert personas.get_for_chat(-100999).name == "Riku"
+    assert personas.get_for_chat(-100998).slug == "default"
     assert "Switched persona" in bot.messages[-1]["text"]
     assert storage.count_messages(-100999) == 0
     result = await app.handle_tg_message(tg_message(-100999, 3, 42, "/persona@some_other_bot cynic"))
     assert result == "ignored_command"
     assert len(bot.messages) == 1
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_admin_list_denies_persona_command(tmp_path: Path) -> None:
+    bot = FakeTelegramBot()
+    config = AppConfig(allowed_chat_ids=frozenset({-100999}), admin_user_ids=frozenset())
+    app, storage, _engine, personas = make_app(tmp_path, config, bot, FakeClock())
+
+    result = await app.handle_tg_message(tg_message(-100999, 1, 42, "/persona cynic"))
+
+    assert result == "unauthorized_admin"
+    assert personas.get_for_chat(-100999).slug == "default"
+    assert bot.messages == []
     storage.close()
 
 

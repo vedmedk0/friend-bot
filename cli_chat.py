@@ -112,11 +112,11 @@ class CLIChatSession:
     def _persona(self,line:str)->bool:
         parts=line.split(maxsplit=1)
         if len(parts)==1:
-            cur=self.personas.current
+            cur=self.personas.get_for_chat(self.chat_id)
             self.printer(f"current persona: {cur.slug}; available: {', '.join(self.personas.available_slugs())}")
         else:
             try:
-                p=self.personas.set_active(parts[1].strip()); self.printer(f"active persona: {p.slug}")
+                p=self.personas.set_for_chat(self.chat_id,parts[1].strip()); self.printer(f"active persona: {p.slug}")
             except PersonaError as exc: self.printer(f"persona error: {exc}")
         return True
     async def _memories(self,line:str)->None:
@@ -126,7 +126,7 @@ class CLIChatSession:
         for item in items: self.printer(f"[memory#{item.id}] {item.text}")
     async def _stances(self)->None:
         if self.memory_store:
-            persona=self.personas.current
+            persona=self.personas.get_for_chat(self.chat_id)
             for stance in self.memory_store.get_all_stances(self.chat_id,persona.slug): self.printer(f"{stance.entity_type}:{stance.entity} affinity={stance.affinity:.3f}")
     async def _chat(self,line:str,reply_to:int|None=None,is_reply:bool=False)->bool:
         username,text=(line.split(":",1) if ":" in line else ("alex",line))
@@ -142,6 +142,19 @@ class CLIChatSession:
         else:self.print_decision(decision)
         return True
 
+async def _run_cli(session: CLIChatSession, engine: BotEngine) -> None:
+    try:
+        while True:
+            try:
+                line = await asyncio.to_thread(input, "chat> ")
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not await session.process_line(line):
+                break
+    finally:
+        await engine.aclose()
+
+
 def main()->None:
     parser=argparse.ArgumentParser(description="Offline friend-bot chat simulator")
     parser.add_argument("--db",default="data/cli_dev.db"); parser.add_argument("--personas-dir",default="personas")
@@ -150,11 +163,7 @@ def main()->None:
     engine=BotEngine(storage,personas,llm,sink,clock,memory_store=memory_store,media_fetcher=DummyMediaFetcher(),transcriber=DummyAudioTranscriber())
     jobs=BotJobs(storage=storage,memory_store=memory_store,persona_registry=personas,llm=llm,sink=sink,clock=clock,policy=engine.policy,config=JobsConfig())
     session=CLIChatSession(engine,storage,personas,clock,sink,memory_store=memory_store,jobs=jobs)
-    try:
-        while True:
-            try:line=input("chat> ")
-            except (EOFError,KeyboardInterrupt):break
-            if not asyncio.run(session.process_line(line)):break
-    finally:storage.close()
+    try: asyncio.run(_run_cli(session, engine))
+    finally: storage.close()
 
 if __name__=="__main__":main()

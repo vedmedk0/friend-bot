@@ -24,6 +24,7 @@ class PersonaRegistry:
         self.default_slug = default_slug
         self._personas: dict[str, PersonaConfig] = {}
         self._active_slug = ""
+        self._chat_overrides: dict[int, str] = {}
         self.reload()
 
     @property
@@ -42,6 +43,16 @@ class PersonaRegistry:
         if slug not in self._personas:
             return self._raise_not_found(slug)
         self._active_slug = slug
+        return self._personas[slug]
+
+    def get_for_chat(self, chat_id: int) -> PersonaConfig:
+        slug = self._chat_overrides.get(chat_id, self._active_slug)
+        return self._personas.get(slug, self._personas[self._active_slug])
+
+    def set_for_chat(self, chat_id: int, slug: str) -> PersonaConfig:
+        if slug not in self._personas:
+            return self._raise_not_found(slug)
+        self._chat_overrides[chat_id] = slug
         return self._personas[slug]
 
     def _raise_not_found(self, slug: str) -> PersonaConfig:
@@ -84,3 +95,6 @@ class PersonaRegistry:
         active = self._active_slug if self._active_slug in loaded else self.default_slug
         self._personas = loaded
         self._active_slug = active
+        self._chat_overrides = {
+            cid: slug for cid, slug in self._chat_overrides.items() if slug in loaded
+        }

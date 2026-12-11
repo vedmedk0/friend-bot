@@ -59,3 +59,19 @@ def test_reload_preserves_active_and_updates_backstory(tmp_path: Path) -> None:
 
     assert registry.current.slug == "cynic"
     assert registry.current.backstory == "updated"
+
+
+def test_chat_overrides_are_isolated_and_pruned_on_reload(tmp_path: Path) -> None:
+    personas = tmp_path / "personas"
+    personas.mkdir()
+    (personas / "default.yaml").write_text("slug: default\nname: Mika\nbackstory: test\n")
+    (personas / "cynic.yaml").write_text("slug: cynic\nname: Riku\nbackstory: test\n")
+    registry = PersonaRegistry(personas)
+
+    registry.set_for_chat(-1001, "cynic")
+    assert registry.get_for_chat(-1001).slug == "cynic"
+    assert registry.get_for_chat(-1002).slug == "default"
+
+    (personas / "cynic.yaml").unlink()
+    registry.reload()
+    assert registry.get_for_chat(-1001).slug == "default"

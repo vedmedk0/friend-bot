@@ -19,12 +19,13 @@ from bot.telegram_io import TelegramSink, map_telegram_message, parse_bot_comman
 
 logger = logging.getLogger(__name__)
 class TelegramApp:
-    def __init__(self, config: AppConfig, engine: BotEngine, personas: PersonaRegistry, bot_id: int, bot_username: str) -> None:
+    def __init__(self, config: AppConfig, engine: BotEngine, personas: PersonaRegistry, bot_id: int, bot_username: str, jobs: BotJobs | None = None) -> None:
         self.config, self.engine, self.personas = config, engine, personas
         self.bot_id, self.bot_username = bot_id, bot_username
+        self.jobs = jobs
         self.seen_chat_ids: set[int] = set(config.allowed_chat_ids)
     def _is_admin(self, user_id: int) -> bool:
-        return not self.config.admin_user_ids or user_id in self.config.admin_user_ids
+        return bool(self.config.admin_user_ids) and user_id in self.config.admin_user_ids
     def _is_chat_allowed(self, chat_id: int) -> bool:
         return not self.config.allowed_chat_ids or chat_id in self.config.allowed_chat_ids
     async def handle_tg_message(self, tg_msg: Any) -> str | None:
@@ -46,6 +47,8 @@ class TelegramApp:
             logger.warning("Ignoring unauthorized chat_id=%s user_id=%s", chat_id, user_id)
             return "unauthorized_chat"
         self.seen_chat_ids.add(chat_id)
+        if self.jobs is not None:
+            self.jobs.register_chat(chat_id)
         if cmd is not None:
             name, arg = cmd
             if name == "__other_bot__":
@@ -54,18 +57,18 @@ class TelegramApp:
                 if not self._is_admin(user_id):
                     return "unauthorized_admin"
                 if not arg:
-                    cur = self.personas.current
+                    cur = self.personas.get_for_chat(chat_id)
                     slugs = ", ".join(self.personas.available_slugs())
                     text = f"Active persona: {cur.slug} ({cur.name}). Available: {slugs}"
                     await self.engine.sink.send_text(chat_id, text, reply_to_message_id=tg_msg.message_id)
                 elif arg == "reload":
                     self.personas.reload()
-                    cur = self.personas.current
+                    cur = self.personas.get_for_chat(chat_id)
                     text = f"Reloaded personas. Active: {cur.slug} ({cur.name})"
                     await self.engine.sink.send_text(chat_id, text, reply_to_message_id=tg_msg.message_id)
                 else:
                     try:
-                        p = self.personas.set_active(arg.strip())
+                        p = self.personas.set_for_chat(chat_id, arg.strip())
                         await self.engine.sink.send_text(chat_id, f"Switched persona to {p.slug} ({p.name}).")
                     except PersonaError:
                         slugs = ", ".join(self.personas.available_slugs())
@@ -74,7 +77,7 @@ class TelegramApp:
             if name == "status":
                 if not self._is_admin(user_id):
                     return "unauthorized_admin"
-                cur = self.personas.current
+                cur = self.personas.get_for_chat(chat_id)
                 now = self.engine.clock.now()
                 energy = self.engine.policy.current_energy(chat_id, now)
                 pending = self.engine.policy.get_state(chat_id).pending_count
@@ -144,9 +147,14 @@ async def run_polling(config: AppConfig | None = None) -> None:
         memory_store = MemoryStore(storage.conn)
         sink = TelegramSink(bot)
         engine = BotEngine(storage, personas, llm, sink, SystemClock(), bot_user_id=me.id, bot_username=bot_username, auto_schedule=True, memory_store=memory_store, media_fetcher=sink, transcriber=transcriber)
-        app = TelegramApp(cfg, engine, personas, me.id, bot_username)
         jobs = BotJobs(storage=storage, memory_store=memory_store, persona_registry=personas, llm=llm, sink=engine.sink, clock=engine.clock, policy=engine.policy, config=JobsConfig(timezone=cfg.timezone), bot_user_id=me.id, bot_username=bot_username)
-        jobs.start_background(app.seen_chat_ids)
+        app = TelegramApp(cfg, engine, personas, me.id, bot_username, jobs=jobs)
+        initial_chats = {
+            cid
+            for cid in (*cfg.allowed_chat_ids, *storage.get_known_chat_ids())
+            if app._is_chat_allowed(cid)
+        }
+        jobs.start_background(initial_chats)
         dp = build_dispatcher(app)
         await dp.start_polling(bot, drop_pending_updates=True)
     finally:

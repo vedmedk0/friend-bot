@@ -58,7 +58,7 @@ class BotJobs:
 
     async def run_nightly_consolidation(self, chat_id: int) -> NightlyReflectionResult:
         now = self.clock.now()
-        persona = self.persona_registry.current
+        persona = self.persona_registry.get_for_chat(chat_id)
         self.memory_store.seed_initial_stances(chat_id, persona, now)
         weekly, monthly, last_reflected = self.memory_store.get_digests(chat_id)
         since = last_reflected if last_reflected > 0 else now - 86400.0
@@ -102,7 +102,7 @@ class BotJobs:
         target = self._quiet_target(chat_id)
         if hours_quiet < target:
             return SilenceCheckDecision(should_speak=False, urge=0, reason=f"quiet {hours_quiet:.1f}h < target {target:.1f}h")
-        persona = self.persona_registry.current
+        persona = self.persona_registry.get_for_chat(chat_id)
         recent = self.storage.get_recent_messages(chat_id, 15)
         weekly, monthly, _ = self.memory_store.get_digests(chat_id)
         stances = self.memory_store.get_relevant_stances(chat_id, persona.slug, recent)
@@ -152,6 +152,9 @@ class BotJobs:
         self._chat_ids.update(chat_ids)
         if self._loop_task is None:
             self._loop_task = asyncio.create_task(self._loop())
+
+    def register_chat(self, chat_id: int) -> None:
+        self._chat_ids.add(chat_id)
 
     async def _loop(self) -> None:
         while True:

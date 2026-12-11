@@ -178,3 +178,48 @@ async def test_auto_schedule_background_timer(tmp_path: Path) -> None:
     assert sink.events[-1]["type"] == "reaction"
     await engine.aclose()
     storage.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_flushes_for_chat_do_not_overlap_llm_calls(
+    tmp_path: Path,
+) -> None:
+    class BlockingLLM(FixtureLLMProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active_calls = 0
+            self.max_active_calls = 0
+            self.call_count = 0
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def decide_gatekeeper(self, ctx):
+            self.call_count += 1
+            self.active_calls += 1
+            self.max_active_calls = max(self.max_active_calls, self.active_calls)
+            self.started.set()
+            try:
+                await self.release.wait()
+                return GatekeeperDecision(action="ignore", urge=0)
+            finally:
+                self.active_calls -= 1
+
+    llm = BlockingLLM()
+    engine, storage, _ = engine_for(tmp_path, llm, FakeClock())
+    await engine.enqueue_message(message(-1, 1, "pending", 0.0))
+
+    first = asyncio.create_task(engine.flush_chat(-1, force=True))
+    await llm.started.wait()
+    second = asyncio.create_task(
+        engine.enqueue_message(message(-1, 2, "Mika are you in", 1.0))
+    )
+    await asyncio.sleep(0)
+    assert llm.max_active_calls == 1
+    assert llm.call_count == 1
+
+    llm.release.set()
+    await asyncio.gather(first, second)
+    assert llm.max_active_calls == 1
+    assert llm.call_count == 2
+    await engine.aclose()
+    storage.close()
