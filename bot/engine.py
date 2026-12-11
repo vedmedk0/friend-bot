@@ -100,7 +100,7 @@ class BotEngine:
         if not force:
             allowed, reason = self.policy.should_call_gatekeeper(chat_id, now)
             if not allowed:
-                self.policy.clear_batch(chat_id)
+                self.policy.defer_or_clear_batch(chat_id, now, reason)
                 return GatekeeperDecision(action="ignore", urge=0, reason=reason)
         self.policy.clear_batch(chat_id)
         persona = self.persona_registry.get_for_chat(chat_id)
@@ -178,6 +178,7 @@ class BotEngine:
             sent_id = await self.sink.send_text(chat_id, text, reply_to_message_id=reply_target)
             if sent_id == 0:
                 return
+            self.policy.record_bot_reply(chat_id, self.clock.now())
             if isinstance(sent_id, int) and sent_id > 0:
                 msg_id = sent_id
             else:

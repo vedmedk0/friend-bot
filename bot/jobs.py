@@ -120,6 +120,7 @@ class BotJobs:
             return SilenceCheckDecision(
                 should_speak=False, urge=decision.urge, reason="send_failed"
             )
+        self.policy.record_bot_reply(chat_id, self.clock.now())
         mid = sent_id if isinstance(sent_id, int) and sent_id > 0 else self.storage.next_negative_message_id(chat_id)
         outgoing = IncomingMessage(chat_id=chat_id, message_id=mid, user_id=self.bot_user_id, username=self.bot_username, display_name=persona.name, text=text, timestamp=self.clock.now())
         self.storage.save_message(outgoing, is_from_bot=True)

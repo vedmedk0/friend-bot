@@ -104,7 +104,9 @@ async def test_low_signal_short_chatter_dropped_with_zero_llm_calls(
     clock.advance(20.0)
     await engine.flush_due()
     assert llm.gatekeeper_calls == []
-    assert engine.policy.get_state(-1).pending_count == 0
+    state = engine.policy.get_state(-1)
+    assert state.pending_count == 2
+    assert state.evaluated_pending_count == 2
     storage.close()
 
 
@@ -123,6 +125,57 @@ async def test_hard_trigger_persona_name_flushes_buffered_batch_immediately(
     assert len(llm.gatekeeper_calls[0].recent_messages) == 2
     stored = storage.get_message_by_id(-1, 2)
     assert stored is not None and stored.is_bot_mentioned
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_hard_trigger_debounce_batches_following_line(tmp_path: Path) -> None:
+    llm = FixtureLLMProvider([GatekeeperDecision(action="react", urge=7, emoji="👀")])
+    clock = FakeClock(initial_time=0.0)
+    policy = SocialPolicy(PolicyConfig(hard_trigger_debounce_seconds=2.5))
+    engine, storage, _ = engine_for(tmp_path, llm, clock, policy=policy)
+
+    await engine.enqueue_message(message(-1, 1, "Mika", 0.0))
+    clock.advance(1.0)
+    await engine.enqueue_message(message(-1, 2, "free at 8?", 1.0))
+    clock.advance(2.4)
+    await engine.flush_due()
+    assert llm.gatekeeper_calls == []
+
+    clock.advance(0.1)
+    await engine.flush_due()
+    assert len(llm.gatekeeper_calls) == 1
+    assert len(llm.gatekeeper_calls[0].recent_messages) == 2
+    storage.close()
+
+
+def test_warm_window_allows_single_unmentioned_follow_up() -> None:
+    policy = SocialPolicy()
+    policy.record_bot_reply(-1, 100.0)
+    policy.record_incoming(-1, message(-1, 1, "free at 8?", 120.0), 120.0, hard_trigger=False)
+
+    assert policy.should_call_gatekeeper(-1, 135.0) == (True, "warm follow-up ready")
+
+
+@pytest.mark.asyncio
+async def test_slow_chatter_accumulates_across_quiet_periods(tmp_path: Path) -> None:
+    llm = FixtureLLMProvider([GatekeeperDecision(action="ignore", urge=0)])
+    clock = FakeClock(initial_time=0.0)
+    engine, storage, _ = engine_for(tmp_path, llm, clock)
+
+    for index in range(4):
+        await engine.enqueue_message(message(-1, index + 1, f"chat {index}", clock.now()))
+        if index < 3:
+            clock.advance(15.0)
+            await engine.flush_due()
+            assert engine.policy.get_state(-1).pending_count == index + 1
+            clock.advance(10.0)
+
+    clock.advance(15.0)
+    await engine.flush_due()
+
+    assert len(llm.gatekeeper_calls) == 1
+    assert engine.policy.get_state(-1).pending_count == 0
     storage.close()
 
 

@@ -20,6 +20,9 @@ class PolicyConfig(BaseModel):
     base_chatter_reply_urge: int = 6
     base_direct_reply_urge: int = 4
     min_react_urge: int = 4
+    hard_trigger_debounce_seconds: float = 0.0
+    warm_window_seconds: float = 90.0
+    chatter_window_seconds: float = 300.0
 
 @dataclass
 class ChatBufferState:
@@ -30,6 +33,9 @@ class ChatBufferState:
     last_pending_message_id: int | None = None
     energy: float = 1.0
     last_energy_ts: float | None = None
+    evaluated_pending_count: int = 0
+    last_hard_trigger_at: float | None = None
+    last_bot_reply_at: float | None = None
 
 class SocialPolicy:
     def __init__(self, config: PolicyConfig | None = None) -> None:
@@ -37,6 +43,11 @@ class SocialPolicy:
         self._states: dict[int, ChatBufferState] = {}
     def get_state(self, chat_id: int) -> ChatBufferState:
         return self._states.setdefault(chat_id, ChatBufferState())
+    def record_bot_reply(self, chat_id: int, now: float) -> None:
+        self.get_state(chat_id).last_bot_reply_at = now
+    def is_warm(self, chat_id: int, now: float) -> bool:
+        last = self.get_state(chat_id).last_bot_reply_at
+        return last is not None and 0.0 <= (now - last) <= self.config.warm_window_seconds
     def detect_hard_trigger(self, msg: IncomingMessage, persona_name: str, bot_username: str) -> bool:
         if msg.is_bot_mentioned or msg.is_reply_to_bot or "@bot" in msg.text.lower():
             return True
@@ -56,21 +67,42 @@ class SocialPolicy:
     def record_incoming(self, chat_id: int, msg: IncomingMessage, now: float, *, hard_trigger: bool) -> ChatBufferState:
         self.current_energy(chat_id, now)
         state = self.get_state(chat_id)
+        if (
+            state.first_pending_at is not None
+            and not state.has_hard_trigger
+            and now - state.first_pending_at > self.config.chatter_window_seconds
+        ):
+            self.clear_batch(chat_id)
+            state = self.get_state(chat_id)
         state.pending_count += 1
         if state.first_pending_at is None:
             state.first_pending_at = now
         state.last_pending_at = now
         state.last_pending_message_id = msg.message_id
         state.has_hard_trigger = state.has_hard_trigger or hard_trigger
+        if hard_trigger:
+            state.last_hard_trigger_at = now
         return state
     def seconds_until_due(self, chat_id: int, now: float) -> float | None:
         state = self.get_state(chat_id)
         if state.pending_count == 0 or state.first_pending_at is None or state.last_pending_at is None:
             return None
+        if state.pending_count <= state.evaluated_pending_count and not state.has_hard_trigger:
+            return None
         if state.has_hard_trigger:
-            return 0.0
+            if self.config.hard_trigger_debounce_seconds <= 0 or state.last_hard_trigger_at is None:
+                return 0.0
+            return max(
+                0.0,
+                min(
+                    state.last_pending_at + self.config.hard_trigger_debounce_seconds - now,
+                    state.first_pending_at + self.config.max_wait_seconds - now,
+                ),
+            )
         quiet = state.last_pending_at + self.config.debounce_seconds - now
         cap = state.first_pending_at + self.config.max_wait_seconds - now
+        if state.evaluated_pending_count > 0:
+            return max(0.0, quiet)
         return max(0.0, min(quiet, cap))
     def is_due(self, chat_id: int, now: float) -> bool:
         rem = self.seconds_until_due(chat_id, now)
@@ -78,10 +110,14 @@ class SocialPolicy:
     def should_call_gatekeeper(self, chat_id: int, now: float) -> tuple[bool, str]:
         energy = self.current_energy(chat_id, now)
         state = self.get_state(chat_id)
-        if state.has_hard_trigger: return True, "hard trigger"
-        if state.pending_count < self.config.min_chatter_messages: return False, "below chatter threshold"
+        if state.has_hard_trigger:
+            if energy < self.config.min_react_energy:
+                return False, "exhausted: cooling down"
+            return True, "hard trigger"
+        required_msgs = 1 if self.is_warm(chat_id, now) else self.config.min_chatter_messages
+        if state.pending_count < required_msgs: return False, "below chatter threshold"
         if energy < self.config.min_reply_energy: return False, "low energy: skipping unmentioned chatter"
-        return True, "chatter batch ready"
+        return True, "warm follow-up ready" if required_msgs == 1 else "chatter batch ready"
     def apply_energy_gate(self, chat_id: int, decision: GatekeeperDecision, now: float, *, hard_trigger: bool) -> GatekeeperDecision:
         energy = self.current_energy(chat_id, now)
         state = self.get_state(chat_id)
@@ -117,7 +153,19 @@ class SocialPolicy:
     def clear_batch(self, chat_id: int) -> None:
         state = self.get_state(chat_id)
         state.pending_count = 0
+        state.evaluated_pending_count = 0
         state.first_pending_at = None
         state.last_pending_at = None
         state.has_hard_trigger = False
+        state.last_hard_trigger_at = None
         state.last_pending_message_id = None
+    def defer_or_clear_batch(self, chat_id: int, now: float, reason: str) -> None:
+        state = self.get_state(chat_id)
+        if (
+            reason == "below chatter threshold"
+            and state.first_pending_at is not None
+            and now - state.first_pending_at <= self.config.chatter_window_seconds
+        ):
+            state.evaluated_pending_count = state.pending_count
+            return
+        self.clear_batch(chat_id)
