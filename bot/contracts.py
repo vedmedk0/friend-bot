@@ -73,6 +73,7 @@ class ChatContext(BaseModel):
     weekly_digest: str = ""
     monthly_lore: str = ""
     relevant_stances: list[StanceRecord] = Field(default_factory=list)
+    stances_seeded: bool = False
     recalled_memories: list[MemoryItem] = Field(default_factory=list)
     energy: float = Field(default=1.0, ge=0.0, le=1.0)
     visual_inputs: list[VisualInput] = Field(default_factory=list)
@@ -133,6 +134,7 @@ class SilenceCheckDecision(BaseModel):
 class NewMemoryCandidate(BaseModel):
     text: str
     salience: float = Field(default=5.0, ge=1.0, le=10.0)
+    supersedes_memory_id: int | None = None
 
 
 class NightlyReflectionResult(BaseModel):
@@ -188,12 +190,7 @@ class LLMProvider(Protocol):
         self, ctx: ChatContext, hours_quiet: float
     ) -> SilenceCheckDecision: ...
 
-    async def reflect_nightly(
-        self,
-        persona: PersonaConfig,
-        day_messages: list[IncomingMessage],
-        current_weekly_digest: str,
-        current_stances: list[StanceRecord],
-        *,
+    async def reflect_nightly(self, persona: PersonaConfig, day_messages: list[IncomingMessage],
+        current_weekly_digest: str, current_stances: list[StanceRecord], *,
         current_monthly_lore: str = "",
-    ) -> NightlyReflectionResult: ...
+        existing_memories: list[MemoryItem] | None = None) -> NightlyReflectionResult: ...

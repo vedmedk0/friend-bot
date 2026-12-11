@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from bot.contracts import IncomingMessage, StanceRecord
-from bot.memory_store import MemoryStore
+from bot.memory_store import MemoryStore, sanitize_fts_query
 from bot.storage import SQLiteStorage
 
 
@@ -62,15 +62,68 @@ def test_decay_keeps_core_floor_and_recall_time(tmp_path: Path) -> None:
     storage.close()
 
 
-def test_blurred_memory_does_not_add_fuzzy_fts_term(tmp_path: Path) -> None:
+def test_blurred_memory_syncs_fts_and_remains_searchable(tmp_path: Path) -> None:
     storage = SQLiteStorage(tmp_path / "blurred-fts.db")
     store = MemoryStore(storage.conn)
     store.add_memory(1, "turtle crossed the garden", salience=3.6, now=100.0)
     store.decay_memories(1, 100.0 + 14 * 86400)
 
-    assert store.recall_memories(1, "fuzzy", now=100.0) == []
+    memory_row = storage.conn.execute(
+        "SELECT id,text FROM memories WHERE chat_id=1"
+    ).fetchone()
+    fts_row = storage.conn.execute(
+        "SELECT text FROM memories_fts WHERE rowid=?", (memory_row["id"],)
+    ).fetchone()
+    assert fts_row["text"] == memory_row["text"]
+    fuzzy_recalled = store.recall_memories(1, "fuzzy", now=100.0)
+    assert fuzzy_recalled and fuzzy_recalled[0].text.startswith("[fuzzy] ")
     recalled = store.recall_memories(1, "turtle", now=100.0, touch=False)
     assert recalled and recalled[0].text.startswith("[fuzzy] ")
+    storage.close()
+
+
+def test_fts_prefix_query_matches_cyrillic_inflection(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "cyrillic-fts.db")
+    store = MemoryStore(storage.conn)
+    store.add_memory(1, "Поход в сауна отменили", now=100.0)
+
+    assert store.recall_memories(1, "сауну", now=100.0, touch=False)
+    assert store.recall_memories(1, "сауна", now=100.0, touch=False)
+    assert sanitize_fts_query("сауну") == '"саун"*'
+    storage.close()
+
+
+def test_add_memory_deduplicates_and_replace_preserves_id(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "memory-replace.db")
+    store = MemoryStore(storage.conn)
+    original = store.add_memory(1, "Sam owes Alex kebabs", salience=4.0, now=100.0)
+    duplicate = store.add_memory(
+        1, "sam owes alex kebabs", salience=7.0, now=200.0
+    )
+
+    assert duplicate.id == original.id
+    assert len(store.get_all_memories(1)) == 1
+    assert duplicate.salience == 7.0
+    replaced = store.replace_memory(
+        1, original.id or 0, "Sam paid Alex back", salience=12.0, now=300.0
+    )
+    memory_row = storage.conn.execute(
+        "SELECT id,text,salience,peak_salience,created_at,last_decayed_at "
+        "FROM memories WHERE chat_id=1"
+    ).fetchone()
+    fts_row = storage.conn.execute(
+        "SELECT text FROM memories_fts WHERE rowid=?", (original.id,)
+    ).fetchone()
+
+    assert replaced.id == original.id
+    assert replaced.salience == 10.0
+    assert memory_row["text"] == "Sam paid Alex back"
+    assert memory_row["salience"] == 10.0
+    assert memory_row["peak_salience"] == 10.0
+    assert memory_row["created_at"] == 100.0
+    assert memory_row["last_decayed_at"] == 300.0
+    assert fts_row["text"] == memory_row["text"]
+    assert len(store.get_all_memories(1)) == 1
     storage.close()
 
 
@@ -79,10 +132,57 @@ def test_stance_topic_matches_word_boundaries(tmp_path: Path) -> None:
     store = MemoryStore(storage.conn)
     store.apply_stance_update(1, "default", StanceRecord(entity="ai", opinion="AI", affinity=0.1), 1.0)
     store.apply_stance_update(1, "default", StanceRecord(entity="go", opinion="Go", affinity=0.1), 1.0)
+    store.apply_stance_update(
+        1, "default",
+        StanceRecord(entity="absent-user", entity_type="user", opinion="unknown"),
+        1.0,
+    )
 
     assert store.get_relevant_stances(1, "default", [msg(1, 1, "wait, said we're going", 2.0)]) == []
     matched = store.get_relevant_stances(1, "default", [msg(1, 2, "AI and Go", 3.0)])
     assert {stance.entity for stance in matched} == {"ai", "go"}
+    storage.close()
+
+
+def test_stance_matches_display_first_name_without_absent_user_padding(
+    tmp_path: Path,
+) -> None:
+    storage = SQLiteStorage(tmp_path / "stance-first-name.db")
+    store = MemoryStore(storage.conn)
+    store.apply_stance_update(
+        1, "default", StanceRecord(entity="alex", entity_type="user", opinion="friend"), 1.0
+    )
+    store.apply_stance_update(
+        1, "default", StanceRecord(entity="sam", entity_type="user", opinion="absent"), 1.0
+    )
+    named_message = msg(1, 1, "hello", 2.0, username="").model_copy(
+        update={"display_name": "Alex Johnson"}
+    )
+
+    matched = store.get_relevant_stances(1, "default", [named_message])
+
+    assert [stance.entity for stance in matched] == ["alex"]
+    storage.close()
+
+
+def test_stance_update_preserves_opinion_on_weak_cross_sign_change(
+    tmp_path: Path,
+) -> None:
+    storage = SQLiteStorage(tmp_path / "stance-opinion.db")
+    store = MemoryStore(storage.conn)
+    store.apply_stance_update(
+        1, "default",
+        StanceRecord(entity="topic", opinion="old view", affinity=-0.04, flexibility=0.1),
+        1.0,
+    )
+
+    updated = store.apply_stance_update(
+        1, "default",
+        StanceRecord(entity="topic", opinion="new view", affinity=0.04, flexibility=0.1),
+        2.0,
+    )
+
+    assert updated.opinion == "old view"
     storage.close()
 
 

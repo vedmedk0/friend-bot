@@ -131,7 +131,7 @@ class BotEngine:
             self.memory_store.seed_initial_stances(chat_id, persona, now)
             weekly_digest, monthly_lore, _ = self.memory_store.get_digests(chat_id)
             relevant = self.memory_store.get_relevant_stances(chat_id, persona.slug, recent)
-        ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.timezone, now_ts=now, recent_messages=recent, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, energy=self.policy.current_energy(chat_id, now), visual_inputs=visuals)
+        ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.timezone, now_ts=now, recent_messages=recent, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, stances_seeded=self.memory_store is not None, energy=self.policy.current_energy(chat_id, now), visual_inputs=visuals)
         raw = await self.llm.decide_gatekeeper(ctx)
         updates = {mid: desc for mid, desc in raw.image_descriptions.items() if self.storage.update_image_summary(chat_id, mid, desc)}
         if updates:
@@ -157,12 +157,13 @@ class BotEngine:
         if decision.action == "react" and decision.emoji and valid_target is not None:
             await self.sink.send_reaction(chat_id, valid_target, decision.emoji)
         elif decision.action == "reply":
-            if self.memory_store is not None:
-                query = decision.memory_query or (
-                    ctx.recent_messages[-1].text if ctx.recent_messages else ""
-                )
+            if (
+                self.memory_store is not None
+                and decision.memory_query
+                and decision.memory_query.strip()
+            ):
                 recalled = self.memory_store.recall_memories(
-                    chat_id, query, now=self.clock.now(), limit=4
+                    chat_id, decision.memory_query.strip(), now=self.clock.now(), limit=4
                 )
                 ctx = ctx.model_copy(update={"recalled_memories": recalled})
             text = (await self.llm.generate_reply(ctx, decision)).strip()

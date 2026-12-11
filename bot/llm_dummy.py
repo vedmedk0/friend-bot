@@ -4,6 +4,7 @@ from bot.contracts import (
     ChatContext,
     GatekeeperDecision,
     IncomingMessage,
+    MemoryItem,
     NightlyReflectionResult,
     PersonaConfig,
     SilenceCheckDecision,
@@ -36,6 +37,7 @@ class DummyLLMProvider:
                 action="reply",
                 urge=9,
                 target_message_id=last.message_id,
+                memory_query=last.text,
                 image_descriptions=image_descriptions,
                 reason="mention, reply-to-bot, or question",
             )
@@ -87,6 +89,7 @@ class DummyLLMProvider:
         current_stances: list[StanceRecord],
         *,
         current_monthly_lore: str = "",
+        existing_memories: list[MemoryItem] | None = None,
     ) -> NightlyReflectionResult:
         return NightlyReflectionResult(
             weekly_digest=current_weekly_digest
@@ -138,6 +141,7 @@ class FixtureLLMProvider:
         current_stances: list[StanceRecord],
         *,
         current_monthly_lore: str = "",
+        existing_memories: list[MemoryItem] | None = None,
     ) -> NightlyReflectionResult:
         if self._reflections:
             return self._reflections.popleft()

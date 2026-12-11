@@ -11,6 +11,7 @@ from bot.contracts import (
     GatekeeperDecision,
     IncomingMessage,
     LLMProvider,
+    MemoryItem,
     PersonaConfig,
     StanceRecord,
     VisualInput,
@@ -19,6 +20,7 @@ from bot.llm_openrouter import OpenRouterLLMProvider, clean_actor_reply
 from bot.prompts import (
     build_actor_messages,
     build_gatekeeper_messages,
+    build_reflection_messages,
     build_silence_messages,
     format_transcript,
 )
@@ -159,6 +161,36 @@ def test_chat_prompts_include_local_time_and_self_context() -> None:
     assert "Mika (YOU)" in actor[1]["content"]
     assert "never react or reply to your own (YOU) message" in gatekeeper[0]["content"]
     assert "rather than raw @handles" in actor[0]["content"]
+
+
+def test_persona_prompts_avoid_duplicate_seeded_stances_and_gatekeeper_lore() -> None:
+    ctx = context(2, 1.0).model_copy(update={"stances_seeded": True})
+    decision = GatekeeperDecision(action="reply", urge=8)
+    gatekeeper = build_gatekeeper_messages(ctx)[0]["content"]
+    actor = build_actor_messages(ctx, decision)[0]["content"]
+    silence = build_silence_messages(ctx, 12.0)[0]["content"]
+
+    assert "Initial stances:" not in gatekeeper
+    assert "monthly" not in gatekeeper
+    assert "Initial stances:" not in actor
+    assert "Monthly lore:\nmonthly" in actor
+    assert "Initial stances:" not in silence
+    assert "Monthly lore:\nmonthly" in silence
+    assert "Set memory_query to 2-4 keywords" in gatekeeper
+
+
+def test_reflection_prompt_includes_memory_ids_and_dedup_instruction() -> None:
+    memory = MemoryItem(
+        id=42, text="Sam owes Alex kebabs", created_at=1.0, last_recalled_at=1.0
+    )
+    messages = build_reflection_messages(
+        persona(), [message(1, "Sam paid Alex back")], "", [],
+        existing_memories=[memory],
+    )
+
+    assert "[id=42] Sam owes Alex kebabs" in messages[1]["content"]
+    assert "supersedes_memory_id={<old_id>}" in messages[0]["content"]
+    assert "Do not duplicate existing_memories" in messages[0]["content"]
 
 
 def test_actor_only_attaches_target_relevant_images() -> None:

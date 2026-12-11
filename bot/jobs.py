@@ -72,6 +72,11 @@ class BotJobs:
         result = await self.llm.reflect_nightly(
             persona, day_messages, weekly, stances,
             current_monthly_lore=monthly,
+            existing_memories=sorted(
+                self.memory_store.get_all_memories(chat_id),
+                key=lambda memory: memory.salience,
+                reverse=True,
+            )[:20],
         )
         if result.reflection_failed:
             logger.warning("Nightly reflection failed for chat %s; leaving messages unreflected", chat_id)
@@ -83,7 +88,15 @@ class BotJobs:
             monthly_lore=cleaned_monthly, reflected_at=now,
         )
         for candidate in result.new_memories:
-            self.memory_store.add_memory(chat_id, candidate.text, salience=candidate.salience, now=now)
+            if candidate.supersedes_memory_id is not None:
+                self.memory_store.replace_memory(
+                    chat_id, candidate.supersedes_memory_id, candidate.text,
+                    salience=candidate.salience, now=now,
+                )
+            else:
+                self.memory_store.add_memory(
+                    chat_id, candidate.text, salience=candidate.salience, now=now
+                )
         for stance in result.stance_updates:
             self.memory_store.apply_stance_update(chat_id, persona.slug, stance, now)
         return result
@@ -107,7 +120,7 @@ class BotJobs:
         recent = self.storage.get_recent_messages(chat_id, 15)
         weekly, monthly, _ = self.memory_store.get_digests(chat_id)
         stances = self.memory_store.get_relevant_stances(chat_id, persona.slug, recent)
-        ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.config.timezone, now_ts=now, recent_messages=recent, weekly_digest=weekly, monthly_lore=monthly, relevant_stances=stances, energy=self.policy.current_energy(chat_id, now))
+        ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.config.timezone, now_ts=now, recent_messages=recent, weekly_digest=weekly, monthly_lore=monthly, relevant_stances=stances, stances_seeded=True, energy=self.policy.current_energy(chat_id, now))
         decision = await self.llm.decide_silence_breaker(ctx, hours_quiet)
         self._next_quiet_target[chat_id] = self._rng.uniform(self.config.min_quiet_hours, self.config.max_quiet_hours)
         text = clean_actor_reply(decision.opening_text or "", persona.name, self.bot_username)

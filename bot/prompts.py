@@ -2,8 +2,7 @@ import json  # isort: skip_file
 from datetime import datetime
 from typing import Any
 
-from bot.contracts import (ChatContext, GatekeeperDecision, IncomingMessage,
-                           PersonaConfig, StanceRecord)
+from bot.contracts import ChatContext, GatekeeperDecision, IncomingMessage, MemoryItem, PersonaConfig, StanceRecord
 from bot.transcript import format_transcript, _resolve_timezone
 from bot.vision import filter_actor_visual_inputs
 
@@ -20,14 +19,21 @@ def _current_local_time(ctx: ChatContext) -> str:
     )
 
 
-def _base_persona_prefix(persona: PersonaConfig, monthly_lore: str = "", weekly_digest: str = "") -> str:
+def _base_persona_prefix(
+    persona: PersonaConfig,
+    monthly_lore: str = "",
+    weekly_digest: str = "",
+    *,
+    include_initial_stances: bool = True,
+    include_monthly_lore: bool = True,
+) -> str:
     lines = [f"Character name: {persona.name}", f"Backstory: {persona.backstory}",
              f"Language hint: {persona.language_hint}", f"Maximum sentences: {persona.max_sentences}",
              "Style rules:", *[f"- {rule}" for rule in persona.style_rules]]
-    if persona.initial_stances:
+    if include_initial_stances and persona.initial_stances:
         lines.append("Initial stances:")
         lines.extend(f"- {entity}: {opinion}" for entity, opinion in persona.initial_stances.items())
-    if monthly_lore:
+    if include_monthly_lore and monthly_lore:
         lines.extend(["Monthly lore:", monthly_lore])
     if weekly_digest:
         lines.extend(["Weekly digest:", weekly_digest])
@@ -42,7 +48,8 @@ def _stance_lines(ctx: ChatContext) -> str:
 
 
 def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
-    system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest)
+    system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest,
+        include_initial_stances=not ctx.stances_seeded, include_monthly_lore=False)
     system += (
         "\nYou are the social intuition filter for a real human participant in a "
         "friends' Telegram group. Most ordinary chatter is ignore. Use react "
@@ -57,7 +64,9 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
         '"urge":0-10,"emoji":string|null,"target_message_id":int|null,'
         '"memory_query":string|null,"reason":string,'
         '"image_descriptions":{"<msg_id>":"concise factual 1-line description '
-        'of attached image"}}'
+        'of attached image"}} '
+        "Set memory_query to 2-4 keywords in the same language/script as the chat "
+        "ONLY when recalling past group facts/events helps; otherwise null."
     )
     current_time = _current_local_time(ctx)
     user = f"energy: {ctx.energy:.2f}{_stance_lines(ctx)}\nrecent_messages:\n"
@@ -85,7 +94,8 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
 
 
 def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list[dict[str, Any]]:
-    system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest)
+    system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest,
+        include_initial_stances=not ctx.stances_seeded, include_monthly_lore=True)
     system += (
         "\nUnplayable Media Rule: NEVER mention being an AI or lacking audio/video "
         "support. When unplayable/unloaded video or audio appears: (1) ignore it if "
@@ -136,7 +146,8 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
 
 
 def build_silence_messages(ctx: ChatContext, hours_quiet: float) -> list[dict[str, str]]:
-    system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest)
+    system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest,
+        include_initial_stances=not ctx.stances_seeded, include_monthly_lore=True)
     system += ("\nDecide if there is a natural open loop, callback, or provocative "
         "take worth dropping into a quiet friend group. Stay quiet unless urge >= 7. "
         'Output JSON-only: {"should_speak":bool,"urge":0-10,'
@@ -162,26 +173,27 @@ def build_silence_messages(ctx: ChatContext, hours_quiet: float) -> list[dict[st
 
 
 def build_reflection_messages(persona: PersonaConfig, day_messages: list[IncomingMessage],
-                              current_weekly_digest: str, current_stances: list[StanceRecord],
-                              current_monthly_lore: str = "") -> list[dict[str, str]]:
+    current_weekly_digest: str, current_stances: list[StanceRecord],
+    current_monthly_lore: str = "", *, existing_memories: list[MemoryItem] | None = None,
+) -> list[dict[str, str]]:
     system = _base_persona_prefix(persona, current_monthly_lore, current_weekly_digest)
     system += (
         "\nConsolidate today's chat into neutral 3rd-person weekly_digest (<=350 words, "
         f"referring to {persona.name} by name, never 'I'), optional 3rd-person "
         'monthly_lore, objective 3rd-person atomic new_memories [{"text":...,'
-        f'"salience":1-10}}], and subjective stance_updates from {persona.name}\'s '
+        f'"salience":1-10,"supersedes_memory_id":int|null}}], and subjective stance_updates from {persona.name}\'s '
         '[{"entity":...,"entity_type":"user"|"topic","affinity":-1.0..1.0,'
         '"opinion":...,"flexibility":0.0..1.0}]. Output JSON-only. '
         "Set monthly_lore to null unless durable long-term lore changed today; "
-        "if updating, preserve still-relevant facts from existing_monthly_lore."
+        "if updating, preserve still-relevant facts from existing_monthly_lore. "
+        "Do not duplicate existing_memories; if an existing memory changed or was "
+        "contradicted today, emit the updated fact in new_memories with "
+        "supersedes_memory_id={<old_id>}."
     )
     stance_text = "\n".join(f"- {s.entity_type}: {s.entity} | affinity={s.affinity:.2f} | opinion={s.opinion} | flexibility={s.flexibility:.2f}" for s in current_stances) or "(no existing stances)"
+    memory_text = "\n".join(f"- [id={memory.id}] {memory.text}" for memory in existing_memories or []) or "(none)"
     user = ("existing_weekly_digest:\n" + current_weekly_digest + "\nexisting_stances:\n"
-            + stance_text + "\nexisting_monthly_lore:\n"
-            + (current_monthly_lore or "(none)")
-            + "\nday_messages:\n"
-            + format_transcript(
-                day_messages, persona_name=persona.name, for_reflection=True
-            ))
-    return [{"role": "system", "content": system},
-            {"role": "user", "content": user}]
+            + stance_text + "\nexisting_monthly_lore:\n" + (current_monthly_lore or "(none)")
+            + "\nexisting_memories:\n" + memory_text + "\nday_messages:\n"
+            + format_transcript(day_messages, persona_name=persona.name, for_reflection=True))
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]

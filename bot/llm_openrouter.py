@@ -10,6 +10,7 @@ from bot.contracts import (
     ChatContext,
     GatekeeperDecision,
     IncomingMessage,
+    MemoryItem,
     NightlyReflectionResult,
     PersonaConfig,
     SilenceCheckDecision,
@@ -162,14 +163,16 @@ class OpenRouterLLMProvider:
     async def reflect_nightly(self, persona: PersonaConfig,
         day_messages: list[IncomingMessage], current_weekly_digest: str,
         current_stances: list[StanceRecord], *,
-        current_monthly_lore: str = "") -> NightlyReflectionResult:
+        current_monthly_lore: str = "",
+        existing_memories: list[MemoryItem] | None = None) -> NightlyReflectionResult:
         if not day_messages:
             return NightlyReflectionResult(weekly_digest=current_weekly_digest)
         try:
             raw = await self._chat(model=self.actor_model,
                 messages=build_reflection_messages(persona, day_messages,
                     current_weekly_digest, current_stances,
-                    current_monthly_lore=current_monthly_lore),
+                    current_monthly_lore=current_monthly_lore,
+                    existing_memories=existing_memories),
                 temperature=0.3, max_tokens=1800, json_mode=True)
             return NightlyReflectionResult.model_validate(extract_json_object(raw))
         except HTTP_ERRORS as exc:

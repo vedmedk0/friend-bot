@@ -8,10 +8,17 @@ from bot.contracts import IncomingMessage, MemoryItem, PersonaConfig, StanceReco
 def sanitize_fts_query(raw: str | None) -> str:
     if not raw:
         return ""
-    words = re.findall(r"\w+", raw, flags=re.UNICODE)
-    tokens = [word.lower() for word in words if len(word) >= 2]
-    unique = list(dict.fromkeys(tokens))[:8]
-    return " OR ".join(f'"{token}"' for token in unique)
+    words = re.findall(r"\w+", raw.lower(), flags=re.UNICODE)
+    unique = [word for word in dict.fromkeys(words) if len(word) >= 2][:12]
+    terms: list[str] = []
+    for token in unique:
+        if token.isdigit() or len(token) <= 4:
+            terms.append(f'"{token}"')
+        elif len(token) == 5:
+            terms.append(f'"{token[:4]}"*')
+        else:
+            terms.append(f'"{token[:max(5, len(token) - 2)]}"*')
+    return " OR ".join(dict.fromkeys(terms))
 
 
 class MemoryStore:
@@ -48,12 +55,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
 
     def apply_stance_update(self, chat_id: int, persona_slug: str, update: StanceRecord, now: float) -> StanceRecord:
         key = update.entity.strip().lower().lstrip("@")
-        row = self._conn.execute("SELECT affinity,flexibility FROM stances WHERE chat_id=? AND persona_slug=? AND entity=?", (chat_id, persona_slug, key)).fetchone()
+        row = self._conn.execute("SELECT affinity,flexibility,opinion FROM stances WHERE chat_id=? AND persona_slug=? AND entity=?", (chat_id, persona_slug, key)).fetchone()
         if row is None:
             affinity = round(update.affinity, 3)
+            opinion = update.opinion
         else:
-            affinity = round(max(-1.0, min(1.0, float(row["affinity"]) + float(row["flexibility"]) * (update.affinity - float(row["affinity"])))), 3)
-        result = StanceRecord(entity=key, entity_type=update.entity_type, affinity=affinity, opinion=update.opinion, flexibility=update.flexibility)
+            old_affinity, flexibility = float(row["affinity"]), float(row["flexibility"])
+            affinity = round(max(-1.0, min(1.0, old_affinity + flexibility * (update.affinity - old_affinity))), 3)
+            old_opinion = str(row["opinion"])
+            opinion = update.opinion if abs(update.affinity - old_affinity) >= 0.1 or flexibility >= 0.3 or old_affinity * update.affinity >= 0 else old_opinion
+        result = StanceRecord(entity=key, entity_type=update.entity_type, affinity=affinity, opinion=opinion, flexibility=update.flexibility)
         self._conn.execute("INSERT INTO stances(chat_id,persona_slug,entity,entity_type,affinity,opinion,flexibility,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,persona_slug,entity) DO UPDATE SET entity_type=excluded.entity_type,affinity=excluded.affinity,opinion=excluded.opinion,flexibility=excluded.flexibility,updated_at=excluded.updated_at", (chat_id, persona_slug, key, result.entity_type, result.affinity, result.opinion, result.flexibility, now))
         self._conn.commit()
         return result
@@ -76,24 +87,51 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
             if msg.image_summary:
                 chunks.append(msg.image_summary.lower())
         text = " ".join(chunks)
-        speakers = {value.lower().lstrip("@") for msg in recent_messages for value in (msg.username, msg.display_name) if value}
+        speakers = {value.lower().lstrip("@") for msg in recent_messages for value in (msg.username, msg.display_name, msg.display_name.split()[0] if msg.display_name.split() else "") if value}
         all_stances = self.get_all_stances(chat_id, persona_slug)
         matched = [stance for stance in all_stances if stance.entity in speakers or re.search(rf"\b{re.escape(stance.entity)}\b", text)]
-        if len(matched) < limit:
-            for stance in (s for s in all_stances if s.entity_type == "user"):
-                if stance not in matched:
-                    matched.append(stance)
-                if len(matched) >= limit:
-                    break
         return matched[:limit]
 
     def add_memory(self, chat_id: int, text: str, *, salience: float = 5.0, now: float) -> MemoryItem:
         salience = max(0.0, min(10.0, salience))
+        norm = " ".join(text.lower().split())
+        existing = self._conn.execute("SELECT id,salience,peak_salience,created_at,recall_count FROM memories WHERE chat_id=? AND lower(replace(text, '[fuzzy] ', ''))=?", (chat_id, norm)).fetchone()
+        if existing is not None:
+            memory_id = int(existing["id"])
+            updated_salience = max(float(existing["salience"]), salience)
+            self._conn.execute("UPDATE memories SET text=?,salience=MAX(salience,?),peak_salience=MAX(peak_salience,?),last_recalled_at=? WHERE id=?", (text, salience, salience, now, memory_id))
+            self._conn.execute("UPDATE memories_fts SET text=? WHERE rowid=?", (text, memory_id))
+            self._conn.commit()
+            return MemoryItem(
+                id=memory_id,
+                text=text,
+                salience=updated_salience,
+                created_at=float(existing["created_at"]),
+                last_recalled_at=now,
+                recall_count=int(existing["recall_count"]),
+            )
         cursor = self._conn.execute("INSERT INTO memories(chat_id,text,salience,peak_salience,created_at,last_recalled_at,last_decayed_at,recall_count) VALUES(?,?,?,?,?,?,?,0)", (chat_id, text, salience, salience, now, now, now))
         rowid = int(cursor.lastrowid)
         self._conn.execute("INSERT INTO memories_fts(rowid,text,chat_id) VALUES(?,?,?)", (rowid, text, str(chat_id)))
         self._conn.commit()
         return MemoryItem(id=rowid, text=text, salience=salience, created_at=now, last_recalled_at=now, recall_count=0)
+
+    def replace_memory(self, chat_id: int, memory_id: int, text: str, *, salience: float = 5.0, now: float) -> MemoryItem:
+        row = self._conn.execute("SELECT id,peak_salience,created_at,recall_count FROM memories WHERE id=? AND chat_id=?", (memory_id, chat_id)).fetchone()
+        if row is None:
+            return self.add_memory(chat_id, text, salience=salience, now=now)
+        salience = max(0.0, min(10.0, salience))
+        self._conn.execute("UPDATE memories SET text=?,salience=?,peak_salience=MAX(peak_salience,?),last_recalled_at=?,last_decayed_at=? WHERE id=?", (text, salience, salience, now, now, memory_id))
+        self._conn.execute("UPDATE memories_fts SET text=? WHERE rowid=?", (text, memory_id))
+        self._conn.commit()
+        return MemoryItem(
+            id=int(row["id"]),
+            text=text,
+            salience=salience,
+            created_at=float(row["created_at"]),
+            last_recalled_at=now,
+            recall_count=int(row["recall_count"]),
+        )
 
     def get_all_memories(self, chat_id: int) -> list[MemoryItem]:
         rows = self._conn.execute("SELECT id,text,salience,created_at,last_recalled_at,recall_count FROM memories WHERE chat_id=? ORDER BY id ASC", (chat_id,)).fetchall()
@@ -103,7 +141,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
         fts_q = sanitize_fts_query(query)
         if not fts_q:
             return []
-        sql = "SELECT m.id,m.text,m.salience,m.created_at,m.last_recalled_at,m.recall_count FROM memories_fts f JOIN memories m ON m.id=f.rowid WHERE f.memories_fts MATCH ? AND m.chat_id=? ORDER BY (m.salience-(bm25(memories_fts)*0.5)) DESC,m.id DESC LIMIT ?"
+        sql = "SELECT m.id,m.text,m.salience,m.created_at,m.last_recalled_at,m.recall_count FROM memories_fts f JOIN memories m ON m.id=f.rowid WHERE f.memories_fts MATCH ? AND m.chat_id=? ORDER BY ((-bm25(memories_fts)*4.0)+(m.salience*0.25)) DESC,m.id DESC LIMIT ?"
         rows = self._conn.execute(sql, (fts_q, chat_id, limit)).fetchall()
         if touch and rows:
             for row in rows:
@@ -134,6 +172,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
                     text = "[fuzzy] " + text
                     blurred += 1
                 self._conn.execute("UPDATE memories SET text=?,salience=?,last_decayed_at=? WHERE id=?", (text, salience, now, row["id"]))
+                self._conn.execute("UPDATE memories_fts SET text=? WHERE rowid=?", (text, row["id"]))
             else:
                 self._conn.execute("UPDATE memories SET salience=?,last_decayed_at=? WHERE id=?", (salience, now, row["id"]))
         self._conn.commit()
