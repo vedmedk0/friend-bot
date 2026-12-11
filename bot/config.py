@@ -1,7 +1,7 @@
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field
@@ -9,6 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class ConfigError(ValueError):
     pass
+
+
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
 
 
 class AppConfig(BaseModel):
@@ -21,11 +24,16 @@ class AppConfig(BaseModel):
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_gatekeeper_model: str = "deepseek/deepseek-v4.1-flash-1017"
     openrouter_actor_model: str = "deepseek/deepseek-v4.1-flash-1017"
+    openrouter_gatekeeper_reasoning: ReasoningEffort = "low"
+    openrouter_actor_reasoning: ReasoningEffort = "medium"
+    openrouter_jobs_reasoning: ReasoningEffort = "medium"
     db_path: Path = Path("data/bot.db")
     personas_dir: Path = Path("personas")
     default_persona: str = "default"
     timezone: str = "Europe/Helsinki"
     bot_username: str = "friend_dev_bot"
+    context_limit: int = Field(default=40, ge=5)
+    memory_recall_limit: int = Field(default=8, ge=1)
     stt_enabled: bool = True
     openrouter_stt_model: str = "openai/whisper-large-v3-turbo"
 
@@ -43,6 +51,15 @@ def _integer_set(raw: str | None, name: str) -> frozenset[int]:
         except ValueError as exc:
             raise ConfigError(f"{name} contains invalid integer: {token}") from exc
     return frozenset(values)
+
+
+def _reasoning_effort(raw: str, name: str) -> ReasoningEffort:
+    effort = raw.strip().lower()
+    if effort in {"off", "false", "0", "disabled"}:
+        effort = "none"
+    if effort not in {"none", "minimal", "low", "medium", "high", "xhigh"}:
+        raise ConfigError(f"invalid {name}: {effort}")
+    return cast(ReasoningEffort, effort)
 
 
 def load_config(
@@ -86,11 +103,25 @@ def load_config(
             "OPENROUTER_ACTOR_MODEL",
             "deepseek/deepseek-v4.1-flash-1017",
         ),
+        openrouter_gatekeeper_reasoning=_reasoning_effort(
+            values.get("OPENROUTER_GATEKEEPER_REASONING", "low"),
+            "OPENROUTER_GATEKEEPER_REASONING",
+        ),
+        openrouter_actor_reasoning=_reasoning_effort(
+            values.get("OPENROUTER_ACTOR_REASONING", "medium"),
+            "OPENROUTER_ACTOR_REASONING",
+        ),
+        openrouter_jobs_reasoning=_reasoning_effort(
+            values.get("OPENROUTER_JOBS_REASONING", "medium"),
+            "OPENROUTER_JOBS_REASONING",
+        ),
         db_path=Path(values.get("DB_PATH", "data/bot.db")),
         personas_dir=Path(values.get("PERSONAS_DIR", "personas")),
         default_persona=values.get("DEFAULT_PERSONA", "default"),
         timezone=values.get("TIMEZONE", "Europe/Helsinki"),
         bot_username=username,
+        context_limit=values.get("CONTEXT_LIMIT", 40),
+        memory_recall_limit=values.get("MEMORY_RECALL_LIMIT", 8),
         stt_enabled=stt_enabled,
         openrouter_stt_model=values.get(
             "OPENROUTER_STT_MODEL", "openai/whisper-large-v3-turbo"

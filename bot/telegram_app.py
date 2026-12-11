@@ -114,6 +114,9 @@ def create_llm_provider(config: AppConfig) -> LLMProvider:
             base_url=config.openrouter_base_url,
             gatekeeper_model=config.openrouter_gatekeeper_model,
             actor_model=config.openrouter_actor_model,
+            gatekeeper_reasoning=config.openrouter_gatekeeper_reasoning,
+            actor_reasoning=config.openrouter_actor_reasoning,
+            jobs_reasoning=config.openrouter_jobs_reasoning,
         )
     raise NotImplementedError("Unknown LLM mode")
 
@@ -147,7 +150,7 @@ async def run_polling(config: AppConfig | None = None) -> None:
         bot_username = me.username or cfg.bot_username
         memory_store = MemoryStore(storage.conn)
         sink = TelegramSink(bot)
-        engine = BotEngine(storage, personas, llm, sink, SystemClock(), bot_user_id=me.id, bot_username=bot_username, timezone=cfg.timezone, policy=SocialPolicy(PolicyConfig(hard_trigger_debounce_seconds=2.5)), auto_schedule=True, memory_store=memory_store, media_fetcher=sink, transcriber=transcriber)
+        engine = BotEngine(storage, personas, llm, sink, SystemClock(), bot_user_id=me.id, bot_username=bot_username, timezone=cfg.timezone, context_limit=cfg.context_limit, memory_recall_limit=cfg.memory_recall_limit, policy=SocialPolicy(PolicyConfig(hard_trigger_debounce_seconds=2.5)), auto_schedule=True, memory_store=memory_store, media_fetcher=sink, transcriber=transcriber)
         jobs = BotJobs(storage=storage, memory_store=memory_store, persona_registry=personas, llm=llm, sink=engine.sink, clock=engine.clock, policy=engine.policy, config=JobsConfig(timezone=cfg.timezone), bot_user_id=me.id, bot_username=bot_username)
         app = TelegramApp(cfg, engine, personas, me.id, bot_username, jobs=jobs)
         initial_chats = {

@@ -1,6 +1,6 @@
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict
 
@@ -14,21 +14,22 @@ class PolicyConfig(BaseModel):
     debounce_seconds: float = 15.0
     max_wait_seconds: float = 60.0
     min_chatter_messages: int = 4
-    energy_regen_per_minute: float = 0.05
-    reply_energy_cost: float = 0.30
-    react_energy_cost: float = 0.10
-    min_reply_energy: float = 0.25
-    min_react_energy: float = 0.10
+    energy_regen_per_minute: float = 0.10
+    reply_energy_cost: float = 0.15
+    react_energy_cost: float = 0.05
+    min_reply_energy: float = 0.15
+    min_react_energy: float = 0.05
     base_chatter_reply_urge: int = 6
     base_direct_reply_urge: int = 4
     min_react_urge: int = 4
     hard_trigger_debounce_seconds: float = 0.0
-    warm_window_seconds: float = 90.0
+    warm_window_seconds: float = 180.0
     chatter_window_seconds: float = 300.0
 
 @dataclass
 class ChatBufferState:
     pending_count: int = 0
+    pending_message_ids: set[int] = field(default_factory=set)
     first_pending_at: float | None = None
     last_pending_at: float | None = None
     has_hard_trigger: bool = False
@@ -84,6 +85,7 @@ class SocialPolicy:
             self.clear_batch(chat_id)
             state = self.get_state(chat_id)
         state.pending_count += 1
+        state.pending_message_ids.add(msg.message_id)
         if state.first_pending_at is None:
             state.first_pending_at = now
         state.last_pending_at = now
@@ -152,7 +154,8 @@ class SocialPolicy:
                 )
             return GatekeeperDecision(action="ignore", urge=decision.urge, target_message_id=decision.target_message_id, reason="exhausted: cooling down")
         base = self.config.base_direct_reply_urge if hard_trigger else self.config.base_chatter_reply_urge
-        required = min(10, base + round((1.0 - energy) * 5))
+        fatigue_scale = 3 if hard_trigger else 5
+        required = min(10, base + round((1.0 - energy) * fatigue_scale))
         if decision.urge < required:
             if valid_emoji is not None and decision.urge >= self.config.min_react_urge and energy >= self.config.min_react_energy:
                 state.energy = round(max(0.0, energy - self.config.react_energy_cost), 4)
@@ -163,6 +166,7 @@ class SocialPolicy:
     def clear_batch(self, chat_id: int) -> None:
         state = self.get_state(chat_id)
         state.pending_count = 0
+        state.pending_message_ids.clear()
         state.evaluated_pending_count = 0
         state.first_pending_at = None
         state.last_pending_at = None

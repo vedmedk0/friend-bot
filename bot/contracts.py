@@ -37,7 +37,7 @@ class PersonaConfig(BaseModel):
     name: str
     backstory: str
     style_rules: list[str] = Field(default_factory=list)
-    max_sentences: int = Field(default=2, ge=1, le=6)
+    max_sentences: int = Field(default=4, ge=1, le=10)
     language_hint: str = "Match the language and slang of the group chat."
     initial_stances: dict[str, str] = Field(default_factory=dict)
     aliases: list[str] = Field(default_factory=list)
@@ -74,6 +74,7 @@ class ChatContext(BaseModel):
     timezone: str = "Europe/Helsinki"
     now_ts: float | None = None
     recent_messages: list[IncomingMessage] = Field(default_factory=list)
+    unread_message_ids: frozenset[int] = Field(default_factory=frozenset)
     weekly_digest: str = ""
     monthly_lore: str = ""
     relevant_stances: list[StanceRecord] = Field(default_factory=list)

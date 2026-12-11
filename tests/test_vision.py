@@ -171,7 +171,7 @@ async def test_openrouter_multimodal_payload_preserves_static_system_cache() -> 
     assert payload["messages"][1]["content"][0]["type"] == "text"
     assert payload["messages"][1]["content"][1] == {
         "type":"image_url","image_url":{"url":"data:image/jpeg;base64,..."}}
-    assert payload["max_tokens"] == 1024
+    assert payload["max_tokens"] == 2048
     assert "message_ids: [1]" in payload["messages"][1]["content"][0]["text"]
     assert decision.image_descriptions == {1:"cat in a sauna"}
     await provider.aclose()

@@ -4,7 +4,7 @@ from typing import Any
 
 from bot.contracts import ChatContext, IncomingMessage, MediaFetcher, VisualInput
 
-MAX_VISION_IMAGES_PER_TURN = 2
+MAX_VISION_IMAGES_PER_TURN = 3
 MAX_VISION_ATTEMPTS = 2
 MAX_IMAGE_BYTES = 2_000_000
 _VISION_ATTEMPTS: dict[tuple[int, int], int] = {}

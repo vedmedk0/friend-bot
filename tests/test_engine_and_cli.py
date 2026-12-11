@@ -62,7 +62,7 @@ async def test_dummy_engine_flows(tmp_path: Path) -> None:
     assert decision.action == "reply"
     assert [event["type"] for event in sink.events[-2:]] == ["typing", "text"]
     assert "[Mika/dummy]" in str(sink.events[-1]["text"])
-    assert sink.events[-1]["reply_to"] is None
+    assert sink.events[-1]["reply_to"] == 3
     assert len(clock.sleep_history) == 1
     assert storage.count_messages(-1) == 4
     storage.close()
@@ -90,26 +90,59 @@ async def test_empty_reply_emits_no_typing_or_text(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_quote_reply_only_for_non_latest_target(tmp_path: Path) -> None:
-    storage = SQLiteStorage(tmp_path / "smart-quote.db")
+async def test_quote_reply_targets_selected_or_latest_human_message(
+    tmp_path: Path,
+) -> None:
+    for chat_id, target_message_id in ((-1, 1), (-2, 3)):
+        storage = SQLiteStorage(tmp_path / f"smart-quote-{abs(chat_id)}.db")
+        sink = ConsoleSink(printer=lambda _line: None)
+        engine = BotEngine(
+            storage,
+            PersonaRegistry(Path("personas")),
+            FixtureLLMProvider(
+                decisions=[
+                    GatekeeperDecision(
+                        action="reply", urge=9, target_message_id=target_message_id
+                    )
+                ],
+                replies=["selected reply"],
+            ),
+            sink,
+            FakeClock(initial_time=100.0),
+        )
+        storage.save_message(message(chat_id, 1, "first"))
+        storage.save_message(message(chat_id, 2, "second"))
+
+        await engine.handle_message(message(chat_id, 3, "hello?"))
+
+        text_events = [event for event in sink.events if event["type"] == "text"]
+        assert text_events[-1]["reply_to"] == target_message_id
+        storage.close()
+
+    storage = SQLiteStorage(tmp_path / "smart-quote-bot-target.db")
     sink = ConsoleSink(printer=lambda _line: None)
     engine = BotEngine(
         storage,
         PersonaRegistry(Path("personas")),
         FixtureLLMProvider(
-            decisions=[GatekeeperDecision(action="reply", urge=9, target_message_id=1)],
-            replies=["latest reply"],
+            decisions=[
+                GatekeeperDecision(action="reply", urge=9, target_message_id=2)
+            ],
+            replies=["safe fallback"],
         ),
         sink,
         FakeClock(initial_time=100.0),
     )
-    storage.save_message(message(-1, 1, "first"))
-    storage.save_message(message(-1, 2, "second"))
+    storage.save_message(message(-3, 1, "human message"))
+    storage.save_message(
+        message(-3, 2, "bot message").model_copy(update={"is_from_bot": True}),
+        is_from_bot=True,
+    )
 
-    await engine.handle_message(message(-1, 3, "hello?"))
+    await engine.handle_message(message(-3, 3, "follow-up"))
 
     text_events = [event for event in sink.events if event["type"] == "text"]
-    assert text_events[-1]["reply_to"] == 1
+    assert text_events[-1]["reply_to"] == 3
     storage.close()
 
 

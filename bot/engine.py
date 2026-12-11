@@ -15,12 +15,13 @@ logger = logging.getLogger(__name__)
 
 
 class BotEngine:
-    def __init__(self, storage: SQLiteStorage, persona_registry: PersonaRegistry, llm: LLMProvider, sink: ChatSink, clock: Clock, *, bot_user_id: int = 0, bot_username: str = "friend_dev_bot", timezone: str = "Europe/Helsinki", context_limit: int = 20, policy: SocialPolicy | None = None, auto_schedule: bool = False, memory_store: MemoryStore | None = None, media_fetcher: MediaFetcher | None = None, transcriber: AudioTranscriber | None = None) -> None:
+    def __init__(self, storage: SQLiteStorage, persona_registry: PersonaRegistry, llm: LLMProvider, sink: ChatSink, clock: Clock, *, bot_user_id: int = 0, bot_username: str = "friend_dev_bot", timezone: str = "Europe/Helsinki", context_limit: int = 40, memory_recall_limit: int = 8, policy: SocialPolicy | None = None, auto_schedule: bool = False, memory_store: MemoryStore | None = None, media_fetcher: MediaFetcher | None = None, transcriber: AudioTranscriber | None = None) -> None:
         self.storage, self.persona_registry = storage, persona_registry
         self.llm, self.sink, self.clock = llm, sink, clock
         self.bot_user_id, self.bot_username = bot_user_id, bot_username.lstrip("@")
         self.timezone = timezone
         self.context_limit = context_limit
+        self.memory_recall_limit = memory_recall_limit
         self.policy = policy or SocialPolicy()
         self.auto_schedule = auto_schedule
         self.memory_store = memory_store
@@ -100,20 +101,23 @@ class BotEngine:
             if not allowed:
                 self.policy.defer_or_clear_batch(chat_id, now, reason)
                 return GatekeeperDecision(action="ignore", urge=0, reason=reason)
+        unread_ids = frozenset(state.pending_message_ids)
         self.policy.clear_batch(chat_id)
         persona = self.persona_registry.get_for_chat(chat_id)
         recent = self.storage.get_recent_messages(chat_id, self.context_limit)
+        if not unread_ids and recent:
+            unread_ids = frozenset({recent[-1].message_id})
         if recent:
             seen_ids = {message.message_id for message in recent}
             parents: list[IncomingMessage] = []
-            for message in reversed(recent[-4:]):
+            for message in reversed(recent[-10:]):
                 parent_id = message.reply_to_message_id
                 if parent_id is not None and parent_id not in seen_ids:
                     parent = self.storage.get_message_by_id(chat_id, parent_id)
                     if parent is not None:
                         parents.append(parent)
                         seen_ids.add(parent_id)
-                if len(parents) >= 2:
+                if len(parents) >= 4:
                     break
             if parents:
                 recent = sorted(
@@ -129,7 +133,7 @@ class BotEngine:
             self.memory_store.seed_initial_stances(chat_id, persona, now)
             weekly_digest, monthly_lore, _ = self.memory_store.get_digests(chat_id)
             relevant = self.memory_store.get_relevant_stances(chat_id, persona.slug, recent)
-        ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.timezone, now_ts=now, recent_messages=recent, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, stances_seeded=self.memory_store is not None, energy=self.policy.current_energy(chat_id, now), visual_inputs=visuals)
+        ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.timezone, now_ts=now, recent_messages=recent, unread_message_ids=unread_ids, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, stances_seeded=self.memory_store is not None, energy=self.policy.current_energy(chat_id, now), visual_inputs=visuals)
         raw = await self.llm.decide_gatekeeper(ctx)
         updates = {mid: desc for mid, desc in raw.image_descriptions.items() if self.storage.update_image_summary(chat_id, mid, desc)}
         if updates:
@@ -148,11 +152,26 @@ class BotEngine:
         return decision
     async def _execute(self, chat_id: int, ctx: ChatContext, decision: GatekeeperDecision, target: int | None) -> None:
         valid_target = target if target is not None and target > 0 else None
-        if valid_target is not None and self.storage.is_bot_message(chat_id, valid_target):
-            if decision.action == "react":
-                return
-            if decision.action == "reply":
-                valid_target = None
+        target_msg = (
+            self.storage.get_message_by_id(chat_id, valid_target)
+            if valid_target is not None and valid_target > 0
+            else None
+        )
+        if decision.action == "react" and (
+            target_msg is None or target_msg.is_from_bot
+        ):
+            return
+        if decision.action == "reply" and (
+            valid_target is None or target_msg is None or target_msg.is_from_bot
+        ):
+            valid_target = next(
+                (
+                    message.message_id
+                    for message in reversed(ctx.recent_messages)
+                    if message.message_id > 0 and not message.is_from_bot
+                ),
+                None,
+            )
         if decision.action == "react" and decision.emoji and valid_target is not None:
             await self.sink.send_reaction(chat_id, valid_target, decision.emoji)
         elif decision.action == "reply":
@@ -162,7 +181,10 @@ class BotEngine:
                 and decision.memory_query.strip()
             ):
                 recalled = self.memory_store.recall_memories(
-                    chat_id, decision.memory_query.strip(), now=self.clock.now(), limit=4
+                    chat_id,
+                    decision.memory_query.strip(),
+                    now=self.clock.now(),
+                    limit=self.memory_recall_limit,
                 )
                 ctx = ctx.model_copy(update={"recalled_memories": recalled})
             text = (await self.llm.generate_reply(ctx, decision)).strip()
@@ -170,12 +192,9 @@ class BotEngine:
                 return
             await self.sink.send_typing(chat_id)
             await self.clock.sleep(min(3.0, max(0.4, len(text) * 0.03)))
-            latest_rows = self.storage.get_recent_messages(chat_id, 1)
-            latest_id = latest_rows[-1].message_id if latest_rows else None
-            reply_target: int | None = None
-            if valid_target is not None and latest_id is not None and valid_target != latest_id:
-                reply_target = valid_target
-            sent_id = await self.sink.send_text(chat_id, text, reply_to_message_id=reply_target)
+            sent_id = await self.sink.send_text(
+                chat_id, text, reply_to_message_id=valid_target
+            )
             if sent_id == 0:
                 return
             self.policy.record_bot_reply(chat_id, self.clock.now())
@@ -183,7 +202,7 @@ class BotEngine:
                 msg_id = sent_id
             else:
                 msg_id = self.storage.next_negative_message_id(chat_id)
-            bot_msg = IncomingMessage(chat_id=chat_id, message_id=msg_id, user_id=self.bot_user_id, username=self.bot_username, display_name=ctx.persona.name, text=text, timestamp=self.clock.now(), reply_to_message_id=reply_target)
+            bot_msg = IncomingMessage(chat_id=chat_id, message_id=msg_id, user_id=self.bot_user_id, username=self.bot_username, display_name=ctx.persona.name, text=text, timestamp=self.clock.now(), reply_to_message_id=valid_target)
             self.storage.save_message(bot_msg, is_from_bot=True)
     async def aclose(self) -> None:
         tasks = list(self._timers.values())

@@ -76,7 +76,7 @@ class BotJobs:
                 self.memory_store.get_all_memories(chat_id),
                 key=lambda memory: memory.salience,
                 reverse=True,
-            )[:20],
+            )[:50],
         )
         if result.reflection_failed:
             logger.warning("Nightly reflection failed for chat %s; leaving messages unreflected", chat_id)
@@ -117,7 +117,7 @@ class BotJobs:
         if hours_quiet < target:
             return SilenceCheckDecision(should_speak=False, urge=0, reason=f"quiet {hours_quiet:.1f}h < target {target:.1f}h")
         persona = self.persona_registry.get_for_chat(chat_id)
-        recent = self.storage.get_recent_messages(chat_id, 15)
+        recent = self.storage.get_recent_messages(chat_id, 30)
         weekly, monthly, _ = self.memory_store.get_digests(chat_id)
         stances = self.memory_store.get_relevant_stances(chat_id, persona.slug, recent)
         ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.config.timezone, now_ts=now, recent_messages=recent, weekly_digest=weekly, monthly_lore=monthly, relevant_stances=stances, stances_seeded=True, energy=self.policy.current_energy(chat_id, now))

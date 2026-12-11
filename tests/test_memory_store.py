@@ -202,6 +202,63 @@ def test_stance_matches_voice_transcript(tmp_path: Path) -> None:
     storage.close()
 
 
+def test_stances_ignore_bot_self_echo_and_stale_human_messages(
+    tmp_path: Path,
+) -> None:
+    storage = SQLiteStorage(tmp_path / "stance-human-window.db")
+    store = MemoryStore(storage.conn)
+    store.apply_stance_update(
+        1, "default", StanceRecord(entity="sauna", opinion="likes saunas"), 1.0
+    )
+    bot_echo = msg(1, 1, "I still think sauna is great", 2.0).model_copy(
+        update={"is_from_bot": True}
+    )
+    movie_messages = [
+        msg(1, mid, "We watched a great movie", float(mid))
+        for mid in (2, 3)
+    ]
+
+    assert store.get_relevant_stances(
+        1, "default", [bot_echo, *movie_messages]
+    ) == []
+
+    stale_messages = [
+        msg(1, 10, "sauna was fun", 10.0),
+        *[
+            msg(1, mid, "Let's talk about movies", float(mid))
+            for mid in range(11, 23)
+        ],
+    ]
+    assert store.get_relevant_stances(
+        1, "default", stale_messages, human_window=8
+    ) == []
+    storage.close()
+
+
+def test_recently_mentioned_stances_rank_ahead_of_older_ones(
+    tmp_path: Path,
+) -> None:
+    storage = SQLiteStorage(tmp_path / "stance-recency.db")
+    store = MemoryStore(storage.conn)
+    store.apply_stance_update(
+        1, "default", StanceRecord(entity="sauna", opinion="old", affinity=0.9), 1.0
+    )
+    store.apply_stance_update(
+        1, "default", StanceRecord(entity="movies", opinion="new", affinity=0.1), 1.0
+    )
+    messages = [
+        msg(1, 1, "Let's talk about sauna", 1.0),
+        msg(1, 2, "Let's pick something to watch", 2.0),
+        msg(1, 3, "I watched movies yesterday", 3.0),
+    ]
+
+    assert [
+        stance.entity
+        for stance in store.get_relevant_stances(1, "default", messages)
+    ] == ["movies", "sauna"]
+    storage.close()
+
+
 def test_memory_schema_includes_decay_fields_and_chat_index(tmp_path: Path) -> None:
     storage = SQLiteStorage(tmp_path / "memory-schema.db")
     MemoryStore(storage.conn)

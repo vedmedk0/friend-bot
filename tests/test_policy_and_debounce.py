@@ -187,7 +187,7 @@ async def test_energy_exhaustion_downgrades_replies_and_recovers(
     clock = FakeClock(initial_time=0.0)
     engine, storage, _sink = engine_for(tmp_path, llm, clock)
     decisions = []
-    for index in range(1, 6):
+    for index in range(1, 8):
         clock.advance(1.0 if index > 1 else 0.0)
         decision = await engine.enqueue_message(
             message(
@@ -200,22 +200,17 @@ async def test_energy_exhaustion_downgrades_replies_and_recovers(
         )
         assert decision is not None
         decisions.append(decision)
-    assert [decision.action for decision in decisions[:3]] == [
-        "reply",
-        "reply",
-        "reply",
-    ]
-    assert decisions[3].action == "ignore"
-    assert decisions[3].emoji is None
-    assert decisions[4].action == "ignore"
-    assert engine.policy.get_state(-1).energy < 0.20
+    assert [decision.action for decision in decisions[:6]] == ["reply"] * 6
+    assert decisions[6].action == "ignore"
+    assert decisions[6].emoji is None
+    assert engine.policy.get_state(-1).energy < 0.15
     clock.advance(600.0)
     decision = await engine.enqueue_message(
-        message(-1, 6, "@bot still there?", clock.now(), mentioned=True)
+        message(-1, 8, "@bot still there?", clock.now(), mentioned=True)
     )
     assert decision is not None
     assert decision.action == "reply"
-    assert engine.policy.get_state(-1).energy > 0.20
+    assert engine.policy.get_state(-1).energy > 0.15
     storage.close()
 
 

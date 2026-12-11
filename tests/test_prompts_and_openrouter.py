@@ -132,6 +132,36 @@ def test_transcript_formats_forward_attribution_and_reflection_media() -> None:
     assert "couldn't load" not in transcript
 
 
+def test_transcript_attributes_reply_targets_and_marks_unread_messages() -> None:
+    older = message(4, "older context")
+    parent = message(5, "Pekka's message").model_copy(
+        update={"username": "pekka", "display_name": "Pekka"}
+    )
+    reply = message(6, "reply").model_copy(update={"reply_to_message_id": 5})
+
+    transcript = format_transcript(
+        [older, parent, reply],
+        unread_message_ids=frozenset({5, 6}),
+    )
+
+    assert "(reply->msg#5 by Pekka)" in transcript
+    assert "--- NEW UNREAD MESSAGES" in transcript
+
+    bot_parent = parent.model_copy(
+        update={"username": "friend_dev_bot", "is_from_bot": True}
+    )
+    self_reply = reply.model_copy(update={"reply_to_message_id": 5})
+    self_transcript = format_transcript(
+        [bot_parent, self_reply],
+        persona_name="Pekka",
+        bot_username="friend_dev_bot",
+    )
+    assert "(reply->msg#5 by YOU)" in self_transcript
+    assert clean_actor_reply(
+        "[msg#6] (reply->msg#5 by Alex) Mika: hi", "Mika"
+    ) == "hi"
+
+
 def test_chat_prompts_include_local_time_and_self_context() -> None:
     bot_message = message(1, "same old joke").model_copy(
         update={
@@ -177,6 +207,10 @@ def test_persona_prompts_avoid_duplicate_seeded_stances_and_gatekeeper_lore() ->
     assert "Initial stances:" not in silence
     assert "Monthly lore:\nmonthly" in silence
     assert "Set memory_query to 2-4 keywords" in gatekeeper
+    assert "explicitly references or depends on a specific past group event" in gatekeeper
+    assert "weekly_digest and relevant_stances are passive background" in gatekeeper
+    assert "Anti-Fixation Rule" in actor
+    assert "immediately let go of previous topics once friends move on" in actor
 
 
 def test_reflection_prompt_includes_memory_ids_and_dedup_instruction() -> None:
@@ -265,9 +299,9 @@ async def test_gatekeeper_parses_fenced_json_and_filters_emojis() -> None:
     assert decision.emoji == "❤"
     assert requests[0].headers["Authorization"] == "Bearer secret"
     assert json.loads(requests[0].content)["model"] == "deepseek/deepseek-v4.1-flash-1017"
-    assert json.loads(requests[0].content)["max_tokens"] == 1024
-    assert json.loads(requests[0].content)["reasoning"] == {"enabled": False}
-    assert json.loads(requests[0].content)["provider"] == {"require_parameters": True}
+    assert json.loads(requests[0].content)["max_tokens"] == 2048
+    assert json.loads(requests[0].content)["reasoning"] == {"effort": "low"}
+    assert "provider" not in json.loads(requests[0].content)
     assert json.loads(requests[0].content)["plugins"] == [{"id": "response-healing"}]
     dropped = await provider.decide_gatekeeper(ctx)
     assert dropped.action == "ignore"
@@ -322,8 +356,14 @@ async def test_fail_closed_on_402_and_garbage_output() -> None:
         ctx.persona, ctx.recent_messages, "existing digest", []
     )
     assert reflection.weekly_digest == "existing digest"
-    assert [payload["max_tokens"] for payload in payloads] == [1024, 350, 1024, 4096]
-    assert all(payload["reasoning"] == {"enabled": False} for payload in payloads)
+    assert [payload["max_tokens"] for payload in payloads] == [2048, 2048, 2560, 8192]
+    assert [payload["reasoning"] for payload in payloads] == [
+        {"effort": "low"},
+        {"effort": "medium"},
+        {"effort": "medium"},
+        {"effort": "medium"},
+    ]
+    assert all("provider" not in payload for payload in payloads)
     await provider.aclose()
 
 
@@ -345,6 +385,15 @@ async def test_json_openrouter_payload_and_non_openrouter_routing_options() -> N
     assert payload["response_format"] == {"type": "json_object"}
     assert payload["provider"] == {"require_parameters": True}
     assert payload["plugins"] == [{"id": "response-healing"}]
+    await provider._chat(
+        model="model", messages=[], temperature=0, max_tokens=10, json_mode=True,
+        reasoning_effort="low",
+    )
+    payload = payloads.pop()
+    assert payload["reasoning"] == {"effort": "low"}
+    assert payload["response_format"] == {"type": "json_object"}
+    assert payload["plugins"] == [{"id": "response-healing"}]
+    assert "provider" not in payload
     await provider.aclose()
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -358,6 +407,40 @@ async def test_json_openrouter_payload_and_non_openrouter_routing_options() -> N
     assert payload["response_format"] == {"type": "json_object"}
     assert "provider" not in payload
     assert "plugins" not in payload
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [400, 404])
+async def test_reasoning_json_fallback_drops_response_format(
+    status_code: int,
+) -> None:
+    payloads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        if len(payloads) == 1:
+            return httpx.Response(status_code, json={"error": "unsupported format"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": '{"action":"reply","urge":8}'},
+                }]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterLLMProvider(api_key="key", http_client=client)
+    decision = await provider.decide_gatekeeper(context(2, 1.0))
+
+    assert decision.action == "reply"
+    assert len(payloads) == 2
+    assert payloads[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in payloads[1]
+    assert payloads[1]["plugins"] == [{"id": "response-healing"}]
+    assert payloads[1]["reasoning"] == {"effort": "low"}
     await provider.aclose()
 
 
@@ -400,6 +483,30 @@ async def test_empty_json_completion_with_reasoning_logs_and_fails_closed(
 
 
 @pytest.mark.asyncio
+async def test_json_completion_recovers_object_from_reasoning() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": None,
+                        "reasoning": '{"action":"reply","urge":8}',
+                    },
+                }]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterLLMProvider(api_key="key", http_client=client)
+    decision = await provider.decide_gatekeeper(context(2, 1.0))
+    assert decision.action == "reply"
+    assert decision.urge == 8
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
 async def test_gatekeeper_parses_text_blocks_in_list_content() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -430,6 +537,9 @@ def test_config_strips_quotes_and_create_provider() -> None:
             "TG_BOT_TOKEN": ' "123:abc" ',
             "LLM_MODE": "openrouter",
             "OPENROUTER_API_KEY": "'sk-or-v1-realkey'",
+            "OPENROUTER_GATEKEEPER_REASONING": "low",
+            "OPENROUTER_ACTOR_REASONING": "high",
+            "OPENROUTER_JOBS_REASONING": "xhigh",
         },
         env_file=None,
     )
@@ -437,6 +547,9 @@ def test_config_strips_quotes_and_create_provider() -> None:
     assert config.openrouter_api_key == "sk-or-v1-realkey"
     provider = create_llm_provider(config)
     assert isinstance(provider, OpenRouterLLMProvider)
+    assert provider.gatekeeper_reasoning == "low"
+    assert provider.actor_reasoning == "high"
+    assert provider.jobs_reasoning == "xhigh"
 
 
 @pytest.mark.asyncio

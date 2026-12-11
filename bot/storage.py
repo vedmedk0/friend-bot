@@ -67,7 +67,7 @@ class SQLiteStorage:
         self._conn.commit()
         return cursor.rowcount > 0
 
-    def get_recent_messages(self, chat_id: int, limit: int = 20) -> list[IncomingMessage]:
+    def get_recent_messages(self, chat_id: int, limit: int = 40) -> list[IncomingMessage]:
         if limit <= 0:
             return []
         rows = self._conn.execute(
@@ -77,7 +77,7 @@ class SQLiteStorage:
         return [self._map_row(row) for row in reversed(rows)]
 
     def get_messages_since(
-        self, chat_id: int, since_ts: float, limit: int = 300
+        self, chat_id: int, since_ts: float, limit: int = 600
     ) -> list[IncomingMessage]:
         if limit <= 0:
             return []
@@ -118,7 +118,7 @@ class SQLiteStorage:
         return self._map_row(row) if row is not None else None
 
     def update_image_summary(self, chat_id: int, message_id: int, summary: str) -> bool:
-        cleaned = summary.strip()[:240]
+        cleaned = summary.strip()[:400]
         if not cleaned:
             return False
         cursor = self._conn.execute(
@@ -129,7 +129,7 @@ class SQLiteStorage:
         return cursor.rowcount > 0
 
     def update_media_transcript(self, chat_id: int, message_id: int, transcript: str) -> bool:
-        cleaned = transcript.strip()[:600]
+        cleaned = transcript.strip()[:1200]
         if not cleaned:
             return False
         cursor = self._conn.execute(

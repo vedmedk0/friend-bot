@@ -9,7 +9,7 @@ from bot.contracts import AudioTranscriber, IncomingMessage, MediaFetcher
 SUPPORTED_STT_FORMATS = frozenset({"ogg", "mp3", "m4a", "wav", "flac", "webm", "aac"})
 MAX_STT_DURATION_SECONDS = 120
 MAX_STT_BYTES = 2_000_000
-MAX_STT_CLIPS_PER_TURN = 2
+MAX_STT_CLIPS_PER_TURN = 3
 MAX_STT_ATTEMPTS = 2
 _STT_FAILURES: dict[tuple[int, int], int] = {}
 logger = logging.getLogger(__name__)

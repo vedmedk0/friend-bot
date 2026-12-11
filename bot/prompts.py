@@ -47,8 +47,11 @@ def _stance_lines(ctx: ChatContext) -> str:
     return "\nrelevant_stances:\n" + json.dumps(values, ensure_ascii=False)
 def _human_reply_rules(persona: PersonaConfig) -> str:
     return ("\nYou are a real human friend texting in Telegram, NEVER a helpful "
-        f"AI assistant. Keep it to at most {persona.max_sentences} short sentences. "
-        "NEVER use bullet lists, numbered lists, markdown headers, or assistant "
+        f"AI assistant. Match length to the moment: 1-2 short sentences for quick "
+        f"banter, reactions, or throwaway jokes, and up to {persona.max_sentences} "
+        "sentences when directly asked a real question, explaining an opinion, or "
+        "riffing on a story. Never write essay walls, bullet lists, numbered lists, "
+        "or markdown headers. NEVER use assistant "
         'filler ("Sure!", "Great question", "As an AI", "Let me know if..."). '
         "Output ONLY raw chat message text: no JSON, no surrounding quotes, and "
         f"never prefix it with {persona.name}:.")
@@ -67,15 +70,30 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
         "choose ignore (or react only if caption/thumbnail/replies make the joke clear); "
         "never reply just to say media didn't load or ask for a summary. "
         "Messages marked (YOU) are your own earlier messages—never react or reply to your own (YOU) message. "
+        "Evaluate ONLY the new/unread messages below the "
+        "--- NEW UNREAD MESSAGES --- divider when it is present, when deciding "
+        "action, direct_address, and target_message_id. Never re-answer older "
+        "messages above (YOU) or above the unread divider. "
+        'Whenever action is "react" or "reply", target_message_id MUST be set '
+        "to the exact integer msg# of the target; never null and never a (YOU) message. "
         'Output only a single valid JSON object matching {"action":"ignore"|"react"|"reply",'
         '"urge":0-10,"direct_address":bool,"emoji":string|null,"target_message_id":int|null,'
         '"memory_query":string|null,"reason":string,'
         '"image_descriptions":{"<msg_id>":"concise factual 1-line description '
         'of attached image"}}. Do not use markdown fences or add prose.'
         "Set memory_query to 2-4 keywords in the same language/script as the chat "
-        "ONLY when recalling past group facts/events helps; otherwise null."
+        "ONLY when a new unread message explicitly references or depends on a "
+        "specific past group event, bet, promise, or fact; keep it null for ordinary "
+        "banter, opinions, or jokes. weekly_digest and relevant_stances are passive "
+        "background—do not trigger reply just because a background digest topic "
+        "exists unless the new unread messages actively discuss it and warrant "
+        "jumping in."
         " Set direct_address=true if a recent message addresses or replies to you "
-        "(including inflected forms or aliases of your name), false for general chatter or homonyms."
+        "(including inflected forms or aliases of your name), false for general chatter or homonyms. "
+        "If a message has (reply->msg#... by <OtherUser>) or continues a 1-on-1 "
+        "exchange between two other users, second-person pronouns (you, ты, вы) "
+        "and unaddressed questions are directed at that user, NOT at you "
+        "(direct_address=false, usually ignore)."
     )
     current_time = _current_local_time(ctx)
     user = f"energy: {ctx.energy:.2f}{_stance_lines(ctx)}\nrecent_messages:\n"
@@ -86,6 +104,7 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
         persona_name=ctx.persona.name,
         bot_username=ctx.bot_username,
         timezone=ctx.timezone,
+        unread_message_ids=ctx.unread_message_ids,
     )
     if ctx.visual_inputs:
         ids = ", ".join(str(visual.message_id) for visual in ctx.visual_inputs)
@@ -106,6 +125,13 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
     system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest,
         include_initial_stances=not ctx.stances_seeded, include_monthly_lore=True)
     system += (
+        "\nAnti-Fixation Rule: Monthly lore, Weekly digest, relevant_stances, and "
+        "recalled_memories are passive background memory—NEVER force callbacks, "
+        "inside jokes, or pet topics into unrelated conversations. Address only "
+        "what is being talked about right now, and immediately let go of previous "
+        "topics once friends move on."
+    )
+    system += (
         "\nUnplayable Media Rule: NEVER mention being an AI or lacking audio/video "
         "support. When unplayable/unloaded video or audio appears: (1) ignore it if "
         "replying to something else; (2) if caption, thumbnail summary, or friends' "
@@ -119,6 +145,8 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
         "\nRefer to friends by their display/first name rather than raw @handles "
         "unless tagging someone absent. Do not repeat a point or joke you already "
         "made in a (YOU) message."
+        " Respond specifically to target_message_id and the new unread turn; do "
+        "not butt into human-to-human exchanges as if their 'you / ты' was about you."
     )
     system += ("\nIf a recalled memory starts with [fuzzy], treat it as a hazy "
                "half-forgotten memory (for example, \"didn't someone say something "
@@ -137,6 +165,7 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
             persona_name=ctx.persona.name,
             bot_username=ctx.bot_username,
             timezone=ctx.timezone,
+            unread_message_ids=ctx.unread_message_ids,
         )
     )
     user = "\n".join(part for part in parts if part)

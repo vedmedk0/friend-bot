@@ -61,31 +61,71 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
         rows = self._conn.execute("SELECT entity,entity_type,affinity,opinion,flexibility FROM stances WHERE chat_id=? AND persona_slug=? ORDER BY ABS(affinity) DESC,entity ASC", (chat_id, persona_slug)).fetchall()
         return [StanceRecord.model_validate(dict(row)) for row in rows]
 
-    def get_relevant_stances(self, chat_id: int, persona_slug: str, recent_messages: list[IncomingMessage], limit: int = 6) -> list[StanceRecord]:
+    def get_relevant_stances(
+        self,
+        chat_id: int,
+        persona_slug: str,
+        recent_messages: list[IncomingMessage],
+        limit: int = 8,
+        human_window: int = 8,
+    ) -> list[StanceRecord]:
+        human_messages = [m for m in recent_messages if not m.is_from_bot][-human_window:]
+        if not human_messages:
+            return []
+
         placeholders = {
             "[photo]", "[voice]", "[voice message]", "[audio]",
             "[video]", "[video message]", "[gif]",
         }
-        chunks: list[str] = []
-        for msg in recent_messages:
-            if msg.text.strip().lower() not in placeholders:
-                chunks.append(msg.text.lower())
-            if msg.media_transcript:
-                chunks.append(msg.media_transcript.lower())
-            if msg.image_summary:
-                chunks.append(msg.image_summary.lower())
-        folded_text = fold_text(" ".join(chunks))
-        speakers = {fold_text(value).lstrip("@") for msg in recent_messages for value in (msg.username, msg.display_name, msg.display_name.split()[0] if msg.display_name.split() else "") if value}
+
+        def match_inputs(messages: list[IncomingMessage]) -> tuple[str, set[str]]:
+            chunks: list[str] = []
+            speakers: set[str] = set()
+            for msg in messages:
+                if msg.text.strip().lower() not in placeholders:
+                    chunks.append(msg.text.lower())
+                if msg.media_transcript:
+                    chunks.append(msg.media_transcript.lower())
+                if msg.image_summary:
+                    chunks.append(msg.image_summary.lower())
+                speakers.update(
+                    fold_text(value).lstrip("@")
+                    for value in (
+                        msg.username,
+                        msg.display_name,
+                        msg.display_name.split()[0] if msg.display_name.split() else "",
+                    )
+                    if value
+                )
+            return fold_text(" ".join(chunks)), speakers
+
+        folded_text, speakers = match_inputs(human_messages)
+        recent_text, recent_speakers = match_inputs(human_messages[-2:])
         all_stances = self.get_all_stances(chat_id, persona_slug)
-        matched = [
-            stance for stance in all_stances
-            if fold_text(stance.entity) in speakers
-            or phrase_matches(
+        matched: list[StanceRecord] = []
+        recent_entities: set[str] = set()
+        for stance in all_stances:
+            entity = fold_text(stance.entity)
+            is_match = entity in speakers or phrase_matches(
                 folded_text, stance.entity,
                 min_stem=2 if stance.entity_type == "user" else 3,
                 prefolded=True,
             )
-        ]
+            if not is_match:
+                continue
+            matched.append(stance)
+            if entity in recent_speakers or phrase_matches(
+                recent_text, stance.entity,
+                min_stem=2 if stance.entity_type == "user" else 3,
+                prefolded=True,
+            ):
+                recent_entities.add(stance.entity)
+        matched.sort(
+            key=lambda stance: (
+                stance.entity not in recent_entities,
+                -abs(stance.affinity),
+            )
+        )
         return matched[:limit]
 
     def add_memory(self, chat_id: int, text: str, *, salience: float = 5.0, now: float) -> MemoryItem:
@@ -133,7 +173,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
         rows = self._conn.execute("SELECT id,text,salience,created_at,last_recalled_at,recall_count FROM memories WHERE chat_id=? ORDER BY id ASC", (chat_id,)).fetchall()
         return [MemoryItem.model_validate(dict(row)) for row in rows]
 
-    def recall_memories(self, chat_id: int, query: str | None, *, now: float, limit: int = 4, touch: bool = True) -> list[MemoryItem]:
+    def recall_memories(self, chat_id: int, query: str | None, *, now: float, limit: int = 8, touch: bool = True) -> list[MemoryItem]:
         fts_q = sanitize_fts_query(query)
         if not fts_q:
             return []

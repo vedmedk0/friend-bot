@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
+from bot.config import ReasoningEffort
 from bot.contracts import (
     ChatContext,
     GatekeeperDecision,
@@ -57,7 +58,7 @@ def clean_actor_reply(
     while len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
         text = text[1:-1].strip()
     text = re.sub(
-        r"^(?:\[msg#-?\d+\]\s*(?:\(reply->msg#-?\d+\)\s*)?"
+        r"^(?:\[msg#-?\d+\]\s*(?:\(reply->msg#-?\d+(?:\s+by\s+[^\)]+)?\)\s*)?"
         r"(?:\[MENTIONED_YOU\]\s*)?)+",
         "",
         text,
@@ -93,10 +94,16 @@ class OpenRouterLLMProvider:
                  base_url: str = "https://openrouter.ai/api/v1",
                  gatekeeper_model: str = "deepseek/deepseek-v4.1-flash-1017",
                  actor_model: str = "deepseek/deepseek-v4.1-flash-1017",
-                 timeout_seconds: float = 25.0,
+                 gatekeeper_reasoning: ReasoningEffort = "low",
+                 actor_reasoning: ReasoningEffort = "medium",
+                 jobs_reasoning: ReasoningEffort = "medium",
+                 timeout_seconds: float = 60.0,
                  http_client: httpx.AsyncClient | None = None) -> None:
         self.api_key, self.base_url = api_key, base_url
         self.gatekeeper_model, self.actor_model = gatekeeper_model, actor_model
+        self.gatekeeper_reasoning = gatekeeper_reasoning
+        self.actor_reasoning = actor_reasoning
+        self.jobs_reasoning = jobs_reasoning
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
 
@@ -106,21 +113,30 @@ class OpenRouterLLMProvider:
 
     async def _chat(self, *, model: str, messages: list[dict[str, Any]],
                     temperature: float, max_tokens: int, json_mode: bool,
-                    disable_reasoning: bool = True) -> str:
+                    reasoning_effort: ReasoningEffort = "none") -> str:
         payload = {"model": model, "messages": messages,
                    "temperature": temperature, "max_tokens": max_tokens}
-        if disable_reasoning:
+        if reasoning_effort == "none":
             payload["reasoning"] = {"enabled": False}
+        else:
+            payload["reasoning"] = {"effort": reasoning_effort}
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
             if "openrouter.ai" in self.base_url.lower():
-                payload["provider"] = {"require_parameters": True}
                 payload["plugins"] = [{"id": "response-healing"}]
+                if reasoning_effort == "none":
+                    payload["provider"] = {"require_parameters": True}
         headers = {"Authorization": f"Bearer {self.api_key}",
                    "Content-Type": "application/json", "X-Title": "friend-bot"}
         response = await self._client.post(
             f"{self.base_url.rstrip('/')}/chat/completions",
             headers=headers, json=payload)
+        if response.status_code in {400, 404} and json_mode and reasoning_effort != "none":
+            fallback_payload = payload.copy()
+            fallback_payload.pop("response_format")
+            response = await self._client.post(
+                f"{self.base_url.rstrip('/')}/chat/completions",
+                headers=headers, json=fallback_payload)
         if response.status_code == 402:
             logger.warning("OpenRouter credit/key spend limit reached (HTTP 402)")
         response.raise_for_status()
@@ -152,6 +168,12 @@ class OpenRouterLLMProvider:
             )
         else:
             text = ""
+        if not text.strip() and json_mode and finish_reason == "stop":
+            raw_reasoning = (
+                message.get("reasoning") or message.get("reasoning_content") or ""
+            ).strip()
+            if raw_reasoning.startswith("{") and raw_reasoning.endswith("}"):
+                text = raw_reasoning
         if not text.strip() or (json_mode and finish_reason == "length"):
             logger.warning(
                 "OpenRouter returned anomalous completion: model=%s "
@@ -170,7 +192,8 @@ class OpenRouterLLMProvider:
         try:
             raw = await self._chat(model=self.gatekeeper_model,
                 messages=build_gatekeeper_messages(ctx), temperature=0.3,
-                max_tokens=1024, json_mode=True, disable_reasoning=True)
+                max_tokens=2048, json_mode=True,
+                reasoning_effort=self.gatekeeper_reasoning)
             decision = GatekeeperDecision.model_validate(extract_json_object(raw))
             emoji = normalize_reaction(decision.emoji)
             if decision.action == "react" and emoji is None:
@@ -186,7 +209,8 @@ class OpenRouterLLMProvider:
         try:
             raw = await self._chat(model=self.actor_model,
                 messages=build_actor_messages(ctx, decision), temperature=0.85,
-                max_tokens=350, json_mode=False, disable_reasoning=True)
+                max_tokens=2048, json_mode=False,
+                reasoning_effort=self.actor_reasoning)
             reply = clean_actor_reply(raw, ctx.persona.name, ctx.bot_username, ctx.persona.aliases)
             if "forgot json" in reply.lower():
                 return ""
@@ -201,8 +225,8 @@ class OpenRouterLLMProvider:
         try:
             raw = await self._chat(model=self.gatekeeper_model,
                 messages=build_silence_messages(ctx, hours_quiet),
-                temperature=0.5, max_tokens=1024, json_mode=True,
-                disable_reasoning=True)
+                temperature=0.5, max_tokens=2560, json_mode=True,
+                reasoning_effort=self.jobs_reasoning)
             return SilenceCheckDecision.model_validate(extract_json_object(raw))
         except HTTP_ERRORS as exc:
             logger.warning("OpenRouter silence check failed closed: %s raw=%r", exc, raw[:200])
@@ -223,8 +247,8 @@ class OpenRouterLLMProvider:
                     current_weekly_digest, current_stances,
                     current_monthly_lore=current_monthly_lore,
                     existing_memories=existing_memories),
-                temperature=0.3, max_tokens=4096, json_mode=True,
-                disable_reasoning=True)
+                temperature=0.3, max_tokens=8192, json_mode=True,
+                reasoning_effort=self.jobs_reasoning)
             return NightlyReflectionResult.model_validate(extract_json_object(raw))
         except HTTP_ERRORS as exc:
             logger.warning("OpenRouter reflection failed closed: %s raw=%r", exc, raw[:200])

@@ -7,6 +7,36 @@ def test_default_dummy_config() -> None:
     config = load_config(environ={}, env_file=None)
     assert config.llm_mode == "dummy"
     assert config.allowed_chat_ids == frozenset()
+    assert config.openrouter_gatekeeper_reasoning == "low"
+    assert config.openrouter_actor_reasoning == "medium"
+    assert config.openrouter_jobs_reasoning == "medium"
+
+
+def test_reasoning_effort_off_is_normalized_to_none() -> None:
+    config = load_config(
+        environ={
+            "OPENROUTER_GATEKEEPER_REASONING": " OFF ",
+            "OPENROUTER_ACTOR_REASONING": "false",
+            "OPENROUTER_JOBS_REASONING": "0",
+        },
+        env_file=None,
+    )
+    assert config.openrouter_gatekeeper_reasoning == "none"
+    assert config.openrouter_actor_reasoning == "none"
+    assert config.openrouter_jobs_reasoning == "none"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "OPENROUTER_GATEKEEPER_REASONING",
+        "OPENROUTER_ACTOR_REASONING",
+        "OPENROUTER_JOBS_REASONING",
+    ],
+)
+def test_invalid_reasoning_effort(name: str) -> None:
+    with pytest.raises(ConfigError, match=name):
+        load_config(environ={name: "extreme"}, env_file=None)
 
 
 def test_chat_ids_and_bot_username() -> None:

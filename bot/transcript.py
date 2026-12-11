@@ -27,14 +27,30 @@ def format_transcript(
     bot_username: str = "",
     timezone: str = "Europe/Helsinki",
     for_reflection: bool = False,
+    unread_message_ids: frozenset[int] | set[int] = frozenset(),
 ) -> str:
     if not messages:
         return "(no recent messages)"
     tz = _resolve_timezone(timezone)
     bot_username = bot_username.lstrip("@").lower()
+    by_id = {message.message_id: message for message in messages}
     lines = []
     prev_ts: float | None = None
+    emitted_non_unread = False
+    emitted_unread_divider = False
     for message in messages:
+        if (
+            not for_reflection
+            and unread_message_ids
+            and message.message_id in unread_message_ids
+            and emitted_non_unread
+            and not emitted_unread_divider
+        ):
+            lines.append(
+                "--- NEW UNREAD MESSAGES (evaluate & respond ONLY to messages "
+                "below; messages above are older context) ---"
+            )
+            emitted_unread_divider = True
         if (
             prev_ts is not None
             and message.timestamp - prev_ts >= 7200
@@ -59,11 +75,24 @@ def format_transcript(
             speaker = f"{message.display_name} (@{message.username})"
         else:
             speaker = message.display_name or f"@{message.username}"
-        reply = (
-            f" (reply->msg#{message.reply_to_message_id})"
-            if message.reply_to_message_id is not None
-            else ""
-        )
+        reply = ""
+        if message.reply_to_message_id is not None:
+            parent = by_id.get(message.reply_to_message_id)
+            if parent is None:
+                reply = f" (reply->msg#{message.reply_to_message_id})"
+            else:
+                parent_is_self = parent.is_from_bot or (
+                    bool(bot_username) and parent.username.lower() == bot_username
+                )
+                parent_label = (
+                    (persona_name or "Bot") if for_reflection else "YOU"
+                ) if parent_is_self else (
+                    parent.display_name or f"@{parent.username}"
+                )
+                reply = (
+                    f" (reply->msg#{message.reply_to_message_id} "
+                    f"by {parent_label})"
+                )
         mention = (
             " [MENTIONED_YOU]"
             if not is_self and (message.is_bot_mentioned or message.is_reply_to_bot)
@@ -96,5 +125,7 @@ def format_transcript(
         lines.append(
             f"{timestamp}[msg#{message.message_id}]{reply}{mention} {speaker}: {text}"
         )
+        if message.message_id not in unread_message_ids:
+            emitted_non_unread = True
         prev_ts = message.timestamp
     return "\n".join(lines)
