@@ -26,6 +26,7 @@ class IncomingMessage(BaseModel):
     media_format: str | None = None
     media_transcript: str | None = None
     is_from_bot: bool = False
+    is_external_bot: bool = False
     forwarded_from: str | None = None
 class VisualInput(BaseModel):
     model_config = ConfigDict(frozen=True)

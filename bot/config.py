@@ -36,6 +36,8 @@ class AppConfig(BaseModel):
     memory_recall_limit: int = Field(default=8, ge=1)
     stt_enabled: bool = True
     openrouter_stt_model: str = "openai/whisper-large-v3-turbo"
+    allow_other_bots: bool = False
+    max_bot_replies_without_human: int = 1
 
 
 def _integer_set(raw: str | None, name: str) -> frozenset[int]:
@@ -86,6 +88,18 @@ def load_config(
     username = values.get("BOT_USERNAME", "friend_dev_bot").lstrip("@")
     stt_raw = values.get("STT_ENABLED", "true").strip().lower()
     stt_enabled = stt_raw in {"1", "true", "yes", "on"}
+    allow_other_bots = values.get("ALLOW_OTHER_BOTS", "false").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    max_bot_replies_raw = values.get("MAX_BOT_REPLIES_WITHOUT_HUMAN", "1")
+    try:
+        max_bot_replies_without_human = int(max_bot_replies_raw)
+    except ValueError as exc:
+        raise ConfigError(
+            "MAX_BOT_REPLIES_WITHOUT_HUMAN must be an integer"
+        ) from exc
+    if max_bot_replies_without_human < 0:
+        raise ConfigError("MAX_BOT_REPLIES_WITHOUT_HUMAN must be >= 0")
     return AppConfig(
         llm_mode=llm_mode,
         tg_bot_token=token,
@@ -126,4 +140,6 @@ def load_config(
         openrouter_stt_model=values.get(
             "OPENROUTER_STT_MODEL", "openai/whisper-large-v3-turbo"
         ),
+        allow_other_bots=allow_other_bots,
+        max_bot_replies_without_human=max_bot_replies_without_human,
     )

@@ -25,6 +25,7 @@ class PolicyConfig(BaseModel):
     hard_trigger_debounce_seconds: float = 0.0
     warm_window_seconds: float = 180.0
     chatter_window_seconds: float = 300.0
+    max_bot_replies_without_human: int = 1
 
 @dataclass
 class ChatBufferState:
@@ -40,6 +41,8 @@ class ChatBufferState:
     evaluated_pending_count: int = 0
     last_hard_trigger_at: float | None = None
     last_bot_reply_at: float | None = None
+    human_pending_count: int = 0
+    bot_replies_since_human: int = 0
 
 class SocialPolicy:
     def __init__(self, config: PolicyConfig | None = None) -> None:
@@ -49,6 +52,13 @@ class SocialPolicy:
         return self._states.setdefault(chat_id, ChatBufferState())
     def record_bot_reply(self, chat_id: int, now: float) -> None:
         self.get_state(chat_id).last_bot_reply_at = now
+    def can_external_bot_trigger(self, chat_id: int) -> bool:
+        return (
+            self.get_state(chat_id).bot_replies_since_human
+            < self.config.max_bot_replies_without_human
+        )
+    def record_bot_to_bot_turn(self, chat_id: int) -> None:
+        self.get_state(chat_id).bot_replies_since_human += 1
     def is_warm(self, chat_id: int, now: float) -> bool:
         last = self.get_state(chat_id).last_bot_reply_at
         return last is not None and 0.0 <= (now - last) <= self.config.warm_window_seconds
@@ -84,15 +94,29 @@ class SocialPolicy:
         ):
             self.clear_batch(chat_id)
             state = self.get_state(chat_id)
+        allow_trigger = (
+            not msg.is_external_bot
+            or state.bot_replies_since_human
+            < self.config.max_bot_replies_without_human
+        )
+        if not msg.is_external_bot:
+            state.bot_replies_since_human = 0
+            state.human_pending_count += 1
+        effective_hard = hard_trigger and allow_trigger
         state.pending_count += 1
         state.pending_message_ids.add(msg.message_id)
         if state.first_pending_at is None:
             state.first_pending_at = now
         state.last_pending_at = now
         state.last_pending_message_id = msg.message_id
-        state.has_hard_trigger = state.has_hard_trigger or hard_trigger
-        state.has_protocol_mention = state.has_protocol_mention or msg.is_bot_mentioned or msg.is_reply_to_bot
-        if hard_trigger:
+        state.has_hard_trigger = state.has_hard_trigger or effective_hard
+        if allow_trigger:
+            state.has_protocol_mention = (
+                state.has_protocol_mention
+                or msg.is_bot_mentioned
+                or msg.is_reply_to_bot
+            )
+        if effective_hard:
             state.last_hard_trigger_at = now
         return state
     def seconds_until_due(self, chat_id: int, now: float) -> float | None:
@@ -126,6 +150,8 @@ class SocialPolicy:
             if energy < self.config.min_react_energy:
                 return False, "exhausted: cooling down"
             return True, "hard trigger"
+        if state.human_pending_count == 0:
+            return False, "bot-only chatter ignored"
         required_msgs = 1 if self.is_warm(chat_id, now) else self.config.min_chatter_messages
         if state.pending_count < required_msgs: return False, "below chatter threshold"
         if energy < self.config.min_reply_energy: return False, "low energy: skipping unmentioned chatter"
@@ -174,6 +200,7 @@ class SocialPolicy:
         state.has_protocol_mention = False
         state.last_hard_trigger_at = None
         state.last_pending_message_id = None
+        state.human_pending_count = 0
     def defer_or_clear_batch(self, chat_id: int, now: float, reason: str) -> None:
         state = self.get_state(chat_id)
         if (

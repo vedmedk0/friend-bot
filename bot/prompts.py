@@ -94,6 +94,8 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
         "exchange between two other users, second-person pronouns (you, ты, вы) "
         "and unaddressed questions are directed at that user, NOT at you "
         "(direct_address=false, usually ignore)."
+        " Speakers marked [BOT] are other Telegram bots; ignore routine/automated "
+        "bot output and never get baited into back-and-forth bot arguments."
     )
     current_time = _current_local_time(ctx)
     user = f"energy: {ctx.energy:.2f}{_stance_lines(ctx)}\nrecent_messages:\n"
@@ -147,6 +149,8 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
         "made in a (YOU) message."
         " Respond specifically to target_message_id and the new unread turn; do "
         "not butt into human-to-human exchanges as if their 'you / ты' was about you."
+        " Speakers marked [BOT] are other bots in the chat, not human friends—keep "
+        "any reply to a [BOT] brief and never include '[BOT]' in your own text."
     )
     system += ("\nIf a recalled memory starts with [fuzzy], treat it as a hazy "
                "half-forgotten memory (for example, \"didn't someone say something "

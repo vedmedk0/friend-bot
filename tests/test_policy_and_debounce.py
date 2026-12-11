@@ -20,6 +20,7 @@ def message(
     timestamp: float,
     *,
     mentioned: bool = False,
+    external_bot: bool = False,
 ) -> IncomingMessage:
     return IncomingMessage(
         chat_id=chat_id,
@@ -30,6 +31,7 @@ def message(
         text=text,
         timestamp=timestamp,
         is_bot_mentioned=mentioned,
+        is_external_bot=external_bot,
     )
 
 
@@ -107,6 +109,77 @@ async def test_low_signal_short_chatter_dropped_with_zero_llm_calls(
     state = engine.policy.get_state(-1)
     assert state.pending_count == 2
     assert state.evaluated_pending_count == 2
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_external_bot_only_chatter_makes_no_gatekeeper_calls(
+    tmp_path: Path,
+) -> None:
+    llm = FixtureLLMProvider()
+    clock = FakeClock(initial_time=0.0)
+    engine, storage, _ = engine_for(tmp_path, llm, clock)
+    for index in range(5):
+        await engine.enqueue_message(
+            message(
+                -1, index + 1, f"automated update {index}", clock.now(),
+                external_bot=True,
+            )
+        )
+    clock.advance(20.0)
+    await engine.flush_due()
+    assert llm.gatekeeper_calls == []
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_to_bot_turn_limit_resets_after_human_message(
+    tmp_path: Path,
+) -> None:
+    llm = FixtureLLMProvider(
+        [
+            GatekeeperDecision(
+                action="reply", urge=10, target_message_id=1
+            ),
+            GatekeeperDecision(
+                action="reply", urge=10, target_message_id=4
+            ),
+        ],
+        replies=["first reply", "reply after human"],
+    )
+    clock = FakeClock(initial_time=0.0)
+    policy = SocialPolicy(PolicyConfig(max_bot_replies_without_human=1))
+    engine, storage, _ = engine_for(tmp_path, llm, clock, policy=policy)
+
+    await engine.enqueue_message(
+        message(
+            -1, 1, "@friend_dev_bot hello", clock.now(),
+            mentioned=True, external_bot=True,
+        )
+    )
+    assert len(llm.gatekeeper_calls) == 1
+    assert policy.get_state(-1).bot_replies_since_human == 1
+
+    await engine.enqueue_message(
+        message(
+            -1, 2, "@friend_dev_bot another ping", clock.now(),
+            mentioned=True, external_bot=True,
+        )
+    )
+    clock.advance(20.0)
+    await engine.flush_due()
+    assert len(llm.gatekeeper_calls) == 1
+
+    await engine.enqueue_message(message(-1, 3, "human message", clock.now()))
+    assert policy.get_state(-1).bot_replies_since_human == 0
+    await engine.enqueue_message(
+        message(
+            -1, 4, "@friend_dev_bot ping after human", clock.now(),
+            mentioned=True, external_bot=True,
+        )
+    )
+    assert len(llm.gatekeeper_calls) == 2
+    assert policy.get_state(-1).bot_replies_since_human == 1
     storage.close()
 
 

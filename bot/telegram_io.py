@@ -133,9 +133,19 @@ def _extract_forward_label(tg_msg: Any) -> str | None:
     return None
 
 
-def map_telegram_message(tg_msg: Any, *, bot_id: int, bot_username: str, storage: SQLiteStorage | None = None) -> IncomingMessage | None:
+def map_telegram_message(
+    tg_msg: Any,
+    *,
+    bot_id: int,
+    bot_username: str,
+    storage: SQLiteStorage | None = None,
+    allow_other_bots: bool = False,
+) -> IncomingMessage | None:
     user = getattr(tg_msg, "from_user", None)
-    if user is None or getattr(user, "is_bot", False):
+    if user is None or int(user.id) == bot_id:
+        return None
+    is_user_bot = bool(getattr(user, "is_bot", False))
+    if is_user_bot and not allow_other_bots:
         return None
     photo_file_id = pick_telegram_photo_file_id(getattr(tg_msg, "photo", None))
     sticker = getattr(tg_msg, "sticker", None)
@@ -175,6 +185,7 @@ def map_telegram_message(tg_msg: Any, *, bot_id: int, bot_username: str, storage
         user_id=user_id, username=username, display_name=display, text=raw,
         timestamp=timestamp, reply_to_message_id=reply_id,
         is_bot_mentioned=is_mention, is_reply_to_bot=is_reply,
+        is_external_bot=is_user_bot,
         forwarded_from=_extract_forward_label(tg_msg),
         photo_file_id=photo_file_id,
         media_kind=meta.get("media_kind"), media_file_id=meta.get("media_file_id"),

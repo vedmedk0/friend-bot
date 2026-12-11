@@ -37,8 +37,17 @@ class FakeTelegramBot:
         self.reactions.append({"chat_id": chat_id, "message_id": message_id, "reaction": reaction})
 
 
-def tg_message(chat_id: int, message_id: int, user_id: int, text: str, *, username: str = "alex", reply=None) -> SimpleNamespace:
-    user = SimpleNamespace(id=user_id, is_bot=False, username=username, first_name="Alex", last_name="")
+def tg_message(
+    chat_id: int,
+    message_id: int,
+    user_id: int,
+    text: str,
+    *,
+    username: str = "alex",
+    reply=None,
+    is_bot: bool = False,
+) -> SimpleNamespace:
+    user = SimpleNamespace(id=user_id, is_bot=is_bot, username=username, first_name="Alex", last_name="")
     return SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=message_id, from_user=user, text=text, caption=None, date=1_700_000_000, reply_to_message=reply, entities=[], caption_entities=[])
 
 
@@ -67,6 +76,31 @@ def test_bot_mention_requires_a_word_boundary() -> None:
     exact = map_telegram_message(tg_message(1, 2, 7, "Hi @FRIEND_DEV_BOT!"), bot_id=777, bot_username="friend_dev_bot")
     assert partial is not None and not partial.is_bot_mentioned
     assert exact is not None and exact.is_bot_mentioned
+
+
+def test_external_bot_mapping_obeys_ingress_flags() -> None:
+    external = tg_message(1, 1, 99, "hello", username="quiz_bot", is_bot=True)
+    assert map_telegram_message(
+        external, bot_id=777, bot_username="friend_dev_bot"
+    ) is None
+
+    mapped = map_telegram_message(
+        external,
+        bot_id=777,
+        bot_username="friend_dev_bot",
+        allow_other_bots=True,
+    )
+    assert mapped is not None
+    assert mapped.is_external_bot is True
+    assert mapped.is_from_bot is False
+
+    own = tg_message(1, 2, 777, "hello", is_bot=True)
+    assert map_telegram_message(
+        own,
+        bot_id=777,
+        bot_username="friend_dev_bot",
+        allow_other_bots=True,
+    ) is None
 
 
 def test_forward_origin_labels_are_mapped() -> None:
@@ -156,6 +190,72 @@ async def test_admin_persona_hot_swap_and_other_bot_command_ignored(tmp_path: Pa
     result = await app.handle_tg_message(tg_message(-100999, 3, 42, "/persona@some_other_bot cynic"))
     assert result == "ignored_command"
     assert len(bot.messages) == 1
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_external_bots_cannot_run_slash_commands(tmp_path: Path) -> None:
+    bot = FakeTelegramBot()
+    config = AppConfig(
+        allowed_chat_ids=frozenset({-100999}),
+        admin_user_ids=frozenset({42}),
+        allow_other_bots=True,
+    )
+    app, storage, _engine, _personas = make_app(tmp_path, config, bot, FakeClock())
+    for index, command in enumerate(
+        ("/persona cynic", "/status", "/bots off", "/chatid"), start=1
+    ):
+        result = await app.handle_tg_message(
+            tg_message(
+                -100999, index, 99, command, username="quiz_bot", is_bot=True
+            )
+        )
+        assert result == "ignored_bot_command"
+    assert storage.count_messages(-100999) == 0
+    assert bot.messages == []
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_bots_commands_toggle_ingress_and_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = FakeTelegramBot()
+    config = AppConfig(
+        allowed_chat_ids=frozenset({-100999}), admin_user_ids=frozenset({42})
+    )
+    app, storage, engine, _personas = make_app(tmp_path, config, bot, FakeClock())
+    external = lambda mid: tg_message(
+        -100999, mid, 99, "ordinary bot chatter",
+        username="quiz_bot", is_bot=True,
+    )
+
+    assert await app.handle_tg_message(external(1)) == "ignored_bot"
+    assert await app.handle_tg_message(tg_message(-100999, 2, 42, "/bots on")) == "bots"
+    assert app.allow_other_bots is True
+    assert await app.handle_tg_message(external(3)) == "enqueued"
+    stored = storage.get_message_by_id(-100999, 3)
+    assert stored is not None and stored.is_external_bot and not stored.is_from_bot
+
+    engine.policy.get_state(-100999).bot_replies_since_human = 1
+    assert await app.handle_tg_message(tg_message(-100999, 4, 42, "/bots off")) == "bots"
+    assert app.allow_other_bots is False
+    assert engine.policy.get_state(-100999).pending_count == 0
+    assert engine.policy.get_state(-100999).bot_replies_since_human == 1
+    assert await app.handle_tg_message(external(5)) == "ignored_bot"
+
+    monkeypatch.setattr(
+        "bot.telegram_app.load_config",
+        lambda: AppConfig(
+            allow_other_bots=True, max_bot_replies_without_human=2
+        ),
+    )
+    assert await app.handle_tg_message(
+        tg_message(-100999, 6, 42, "/bots reload")
+    ) == "bots"
+    assert app.allow_other_bots is True
+    assert engine.policy.config.max_bot_replies_without_human == 2
+    assert await app.handle_tg_message(external(7)) == "enqueued"
     storage.close()
 
 

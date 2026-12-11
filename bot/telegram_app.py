@@ -23,6 +23,7 @@ class TelegramApp:
     def __init__(self, config: AppConfig, engine: BotEngine, personas: PersonaRegistry, bot_id: int, bot_username: str, jobs: BotJobs | None = None) -> None:
         self.config, self.engine, self.personas = config, engine, personas
         self.bot_id, self.bot_username = bot_id, bot_username
+        self.allow_other_bots: bool = config.allow_other_bots
         self.jobs = jobs
         self.seen_chat_ids: set[int] = set(config.allowed_chat_ids)
     def _is_admin(self, user_id: int) -> bool:
@@ -31,10 +32,16 @@ class TelegramApp:
         return not self.config.allowed_chat_ids or chat_id in self.config.allowed_chat_ids
     async def handle_tg_message(self, tg_msg: Any) -> str | None:
         user = getattr(tg_msg, "from_user", None)
-        if user is None or getattr(user, "is_bot", False):
+        if user is None or int(user.id) == self.bot_id:
             return None
-        chat_id, user_id = tg_msg.chat.id, user.id
+        chat_id, user_id = tg_msg.chat.id, int(user.id)
         raw = (getattr(tg_msg, "text", None) or getattr(tg_msg, "caption", None) or "").strip()
+        is_external_bot = bool(getattr(user, "is_bot", False))
+        if is_external_bot:
+            if parse_bot_command(raw, self.bot_username) is not None:
+                return "ignored_bot_command"
+            if not self.allow_other_bots:
+                return "ignored_bot"
         has_media = any(getattr(tg_msg, name, None) is not None
                         for name in ("animation", "voice", "audio", "video_note", "video"))
         if not raw and getattr(tg_msg, "photo", None) is None and getattr(tg_msg, "sticker", None) is None and not has_media:
@@ -82,11 +89,59 @@ class TelegramApp:
                 now = self.engine.clock.now()
                 energy = self.engine.policy.current_energy(chat_id, now)
                 pending = self.engine.policy.get_state(chat_id).pending_count
-                text = f"Persona: {cur.slug} ({cur.name}) | mode={self.config.llm_mode} | energy={energy:.2f} | pending={pending}"
+                text = f"Persona: {cur.slug} ({cur.name}) | mode={self.config.llm_mode} | energy={energy:.2f} | pending={pending} | bots={'on' if self.allow_other_bots else 'off'}"
                 await self.engine.sink.send_text(chat_id, text)
                 return "status"
+            if name == "bots":
+                if not self._is_admin(user_id):
+                    return "unauthorized_admin"
+                state = self.engine.policy.get_state(chat_id)
+                if not arg:
+                    text = (
+                        f"Other bots: {'on' if self.allow_other_bots else 'off'} | "
+                        "max_bot_replies_without_human="
+                        f"{self.engine.policy.config.max_bot_replies_without_human} | "
+                        f"bot_streak={state.bot_replies_since_human}"
+                    )
+                elif arg.lower() == "on":
+                    self.allow_other_bots = True
+                    state.bot_replies_since_human = 0
+                    text = "Other bots enabled."
+                elif arg.lower() == "off":
+                    self.allow_other_bots = False
+                    self.engine._cancel_timer(chat_id)
+                    self.engine.policy.clear_batch(chat_id)
+                    text = "Other bots disabled."
+                elif arg.lower() == "reload":
+                    reloaded = load_config()
+                    self.allow_other_bots = reloaded.allow_other_bots
+                    self.engine.policy.config = self.engine.policy.config.model_copy(
+                        update={
+                            "max_bot_replies_without_human":
+                                reloaded.max_bot_replies_without_human
+                        }
+                    )
+                    self.personas.reload()
+                    text = (
+                        f"Reloaded settings: Other bots: "
+                        f"{'on' if self.allow_other_bots else 'off'} | "
+                        "max_bot_replies_without_human="
+                        f"{self.engine.policy.config.max_bot_replies_without_human}"
+                    )
+                else:
+                    text = "Usage: /bots [on|off|reload]"
+                await self.engine.sink.send_text(
+                    chat_id, text, reply_to_message_id=tg_msg.message_id
+                )
+                return "bots"
             return "ignored_command"
-        incoming = map_telegram_message(tg_msg, bot_id=self.bot_id, bot_username=self.bot_username, storage=self.engine.storage)
+        incoming = map_telegram_message(
+            tg_msg,
+            bot_id=self.bot_id,
+            bot_username=self.bot_username,
+            storage=self.engine.storage,
+            allow_other_bots=self.allow_other_bots,
+        )
         if incoming is None:
             return None
         await self.engine.enqueue_message(incoming)
@@ -150,7 +205,7 @@ async def run_polling(config: AppConfig | None = None) -> None:
         bot_username = me.username or cfg.bot_username
         memory_store = MemoryStore(storage.conn)
         sink = TelegramSink(bot)
-        engine = BotEngine(storage, personas, llm, sink, SystemClock(), bot_user_id=me.id, bot_username=bot_username, timezone=cfg.timezone, context_limit=cfg.context_limit, memory_recall_limit=cfg.memory_recall_limit, policy=SocialPolicy(PolicyConfig(hard_trigger_debounce_seconds=2.5)), auto_schedule=True, memory_store=memory_store, media_fetcher=sink, transcriber=transcriber)
+        engine = BotEngine(storage, personas, llm, sink, SystemClock(), bot_user_id=me.id, bot_username=bot_username, timezone=cfg.timezone, context_limit=cfg.context_limit, memory_recall_limit=cfg.memory_recall_limit, policy=SocialPolicy(PolicyConfig(hard_trigger_debounce_seconds=2.5, max_bot_replies_without_human=cfg.max_bot_replies_without_human)), auto_schedule=True, memory_store=memory_store, media_fetcher=sink, transcriber=transcriber)
         jobs = BotJobs(storage=storage, memory_store=memory_store, persona_registry=personas, llm=llm, sink=engine.sink, clock=engine.clock, policy=engine.policy, config=JobsConfig(timezone=cfg.timezone), bot_user_id=me.id, bot_username=bot_username)
         app = TelegramApp(cfg, engine, personas, me.id, bot_username, jobs=jobs)
         initial_chats = {

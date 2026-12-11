@@ -68,10 +68,23 @@ class BotEngine:
         return await self.flush_chat(msg.chat_id, force=True)
     def _ingest_incoming(self, msg: IncomingMessage, now: float) -> bool:
         persona = self.persona_registry.get_for_chat(msg.chat_id)
-        protocol = self.policy.detect_protocol_mention(msg, self.bot_username)
+        allow_external_trigger = (
+            not msg.is_external_bot
+            or self.policy.can_external_bot_trigger(msg.chat_id)
+        )
+        protocol = (
+            self.policy.detect_protocol_mention(msg, self.bot_username)
+            if allow_external_trigger
+            else False
+        )
         if protocol and not (msg.is_bot_mentioned or msg.is_reply_to_bot):
             msg = msg.model_copy(update={"is_bot_mentioned": True})
-        hard = protocol or self.policy.detect_hard_trigger(msg, persona.name, self.bot_username, persona.aliases)
+        hard = (
+            protocol
+            or self.policy.detect_hard_trigger(
+                msg, persona.name, self.bot_username, persona.aliases
+            )
+        ) if allow_external_trigger else False
         if not self.storage.save_message(msg, is_from_bot=False): return False
         self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
         return True
@@ -102,6 +115,7 @@ class BotEngine:
                 self.policy.defer_or_clear_batch(chat_id, now, reason)
                 return GatekeeperDecision(action="ignore", urge=0, reason=reason)
         unread_ids = frozenset(state.pending_message_ids)
+        batch_had_human = state.human_pending_count > 0
         self.policy.clear_batch(chat_id)
         persona = self.persona_registry.get_for_chat(chat_id)
         recent = self.storage.get_recent_messages(chat_id, self.context_limit)
@@ -148,9 +162,19 @@ class BotEngine:
         effective_hard = hard if raw.direct_address is None else (protocol_direct or raw.direct_address)
         decision = self.policy.apply_energy_gate(chat_id, raw, self.clock.now(), hard_trigger=effective_hard)
         target = decision.target_message_id if decision.target_message_id is not None else fallback
-        await self._execute(chat_id, ctx, decision, target)
+        await self._execute(
+            chat_id, ctx, decision, target, batch_had_human=batch_had_human
+        )
         return decision
-    async def _execute(self, chat_id: int, ctx: ChatContext, decision: GatekeeperDecision, target: int | None) -> None:
+    async def _execute(
+        self,
+        chat_id: int,
+        ctx: ChatContext,
+        decision: GatekeeperDecision,
+        target: int | None,
+        *,
+        batch_had_human: bool,
+    ) -> None:
         valid_target = target if target is not None and target > 0 else None
         target_msg = (
             self.storage.get_message_by_id(chat_id, valid_target)
@@ -172,8 +196,17 @@ class BotEngine:
                 ),
                 None,
             )
+            target_msg = (
+                self.storage.get_message_by_id(chat_id, valid_target)
+                if valid_target is not None
+                else None
+            )
         if decision.action == "react" and decision.emoji and valid_target is not None:
             await self.sink.send_reaction(chat_id, valid_target, decision.emoji)
+            if not batch_had_human or (
+                target_msg is not None and target_msg.is_external_bot
+            ):
+                self.policy.record_bot_to_bot_turn(chat_id)
         elif decision.action == "reply":
             if (
                 self.memory_store is not None
@@ -197,6 +230,10 @@ class BotEngine:
             )
             if sent_id == 0:
                 return
+            if not batch_had_human or (
+                target_msg is not None and target_msg.is_external_bot
+            ):
+                self.policy.record_bot_to_bot_turn(chat_id)
             self.policy.record_bot_reply(chat_id, self.clock.now())
             if isinstance(sent_id, int) and sent_id > 0:
                 msg_id = sent_id

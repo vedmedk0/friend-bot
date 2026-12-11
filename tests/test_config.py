@@ -10,6 +10,32 @@ def test_default_dummy_config() -> None:
     assert config.openrouter_gatekeeper_reasoning == "low"
     assert config.openrouter_actor_reasoning == "medium"
     assert config.openrouter_jobs_reasoning == "medium"
+    assert config.allow_other_bots is False
+    assert config.max_bot_replies_without_human == 1
+
+
+def test_external_bot_config_flags() -> None:
+    config = load_config(
+        environ={
+            "ALLOW_OTHER_BOTS": " true ",
+            "MAX_BOT_REPLIES_WITHOUT_HUMAN": "2",
+        },
+        env_file=None,
+    )
+    assert config.allow_other_bots is True
+    assert config.max_bot_replies_without_human == 2
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["-1", "invalid"],
+)
+def test_invalid_max_bot_replies_without_human(value: str) -> None:
+    with pytest.raises(ConfigError, match="MAX_BOT_REPLIES_WITHOUT_HUMAN"):
+        load_config(
+            environ={"MAX_BOT_REPLIES_WITHOUT_HUMAN": value},
+            env_file=None,
+        )
 
 
 def test_reasoning_effort_off_is_normalized_to_none() -> None:

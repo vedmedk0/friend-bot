@@ -75,6 +75,8 @@ def format_transcript(
             speaker = f"{message.display_name} (@{message.username})"
         else:
             speaker = message.display_name or f"@{message.username}"
+        if not is_self and message.is_external_bot:
+            speaker += " [BOT]"
         reply = ""
         if message.reply_to_message_id is not None:
             parent = by_id.get(message.reply_to_message_id)

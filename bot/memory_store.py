@@ -69,7 +69,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, chat_id UNINDEX
         limit: int = 8,
         human_window: int = 8,
     ) -> list[StanceRecord]:
-        human_messages = [m for m in recent_messages if not m.is_from_bot][-human_window:]
+        human_messages = [
+            m for m in recent_messages
+            if not m.is_from_bot and not m.is_external_bot
+        ][-human_window:]
         if not human_messages:
             return []
 
