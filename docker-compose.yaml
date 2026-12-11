@@ -1,0 +1,12 @@
+services:
+  friend-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: friend-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./personas:/app/personas:ro
