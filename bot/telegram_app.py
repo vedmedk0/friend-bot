@@ -6,11 +6,12 @@ from aiogram import Bot, Dispatcher, Router
 
 from bot.clock import SystemClock
 from bot.config import AppConfig, ConfigError, load_config
-from bot.contracts import LLMProvider
+from bot.contracts import AudioTranscriber, LLMProvider
 from bot.engine import BotEngine
 from bot.jobs import BotJobs, JobsConfig
 from bot.llm_dummy import DummyLLMProvider, FixtureLLMProvider
 from bot.llm_openrouter import OpenRouterLLMProvider
+from bot.media_stt import DummyAudioTranscriber, OpenRouterAudioTranscriber
 from bot.memory_store import MemoryStore
 from bot.persona import PersonaError, PersonaRegistry
 from bot.storage import SQLiteStorage
@@ -32,7 +33,9 @@ class TelegramApp:
             return None
         chat_id, user_id = tg_msg.chat.id, user.id
         raw = (getattr(tg_msg, "text", None) or getattr(tg_msg, "caption", None) or "").strip()
-        if not raw:
+        has_media = any(getattr(tg_msg, name, None) is not None
+                        for name in ("voice", "audio", "video_note", "video"))
+        if not raw and getattr(tg_msg, "photo", None) is None and getattr(tg_msg, "sticker", None) is None and not has_media:
             return None
         cmd = parse_bot_command(raw, self.bot_username)
         if cmd and cmd[0] == "chatid" and (self._is_admin(user_id) or self._is_chat_allowed(chat_id)):
@@ -109,6 +112,20 @@ def create_llm_provider(config: AppConfig) -> LLMProvider:
             actor_model=config.openrouter_actor_model,
         )
     raise NotImplementedError("Unknown LLM mode")
+
+
+def create_transcriber(config: AppConfig) -> AudioTranscriber | None:
+    if not config.stt_enabled:
+        return None
+    if config.llm_mode == "openrouter":
+        return OpenRouterAudioTranscriber(
+            api_key=config.openrouter_api_key,
+            base_url=config.openrouter_base_url,
+            model=config.openrouter_stt_model,
+        )
+    return DummyAudioTranscriber()
+
+
 async def run_polling(config: AppConfig | None = None) -> None:
     logging.basicConfig(level=logging.INFO)
     cfg = config or load_config()
@@ -120,11 +137,13 @@ async def run_polling(config: AppConfig | None = None) -> None:
     bot = Bot(token=cfg.tg_bot_token)
     engine: BotEngine | None = None
     jobs: BotJobs | None = None
+    transcriber = create_transcriber(cfg)
     try:
         me = await bot.get_me()
         bot_username = me.username or cfg.bot_username
         memory_store = MemoryStore(storage.conn)
-        engine = BotEngine(storage, personas, llm, TelegramSink(bot), SystemClock(), bot_user_id=me.id, bot_username=bot_username, auto_schedule=True, memory_store=memory_store)
+        sink = TelegramSink(bot)
+        engine = BotEngine(storage, personas, llm, sink, SystemClock(), bot_user_id=me.id, bot_username=bot_username, auto_schedule=True, memory_store=memory_store, media_fetcher=sink, transcriber=transcriber)
         app = TelegramApp(cfg, engine, personas, me.id, bot_username)
         jobs = BotJobs(storage=storage, memory_store=memory_store, persona_registry=personas, llm=llm, sink=engine.sink, clock=engine.clock, policy=engine.policy, config=JobsConfig(timezone=cfg.timezone), bot_user_id=me.id, bot_username=bot_username)
         jobs.start_background(app.seen_chat_ids)
@@ -138,6 +157,9 @@ async def run_polling(config: AppConfig | None = None) -> None:
         aclose_llm = getattr(llm, "aclose", None)
         if callable(aclose_llm):
             await aclose_llm()
+        aclose_transcriber = getattr(transcriber, "aclose", None)
+        if callable(aclose_transcriber):
+            await aclose_transcriber()
         storage.close()
         await bot.session.close()
 

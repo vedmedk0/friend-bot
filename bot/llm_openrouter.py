@@ -71,7 +71,7 @@ class OpenRouterLLMProvider:
         if self._owns_client:
             await self._client.aclose()
 
-    async def _chat(self, *, model: str, messages: list[dict[str, str]],
+    async def _chat(self, *, model: str, messages: list[dict[str, Any]],
                     temperature: float, max_tokens: int, json_mode: bool) -> str:
         payload = {"model": model, "messages": messages,
                    "temperature": temperature, "max_tokens": max_tokens}

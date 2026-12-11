@@ -19,11 +19,24 @@ class DummyLLMProvider:
             return GatekeeperDecision(action="ignore", urge=0, reason="empty context")
         last = ctx.recent_messages[-1]
         lower = last.text.lower()
+        image_descriptions = {
+            visual.message_id: f"dummy vision summary for msg#{visual.message_id}"
+            for visual in ctx.visual_inputs
+        }
+        if (ctx.visual_inputs and last.photo_file_id
+                and not (last.is_bot_mentioned or last.is_reply_to_bot or "?" in last.text)):
+            return GatekeeperDecision(
+                action="react", urge=6, emoji="👀",
+                target_message_id=last.message_id,
+                image_descriptions=image_descriptions,
+                reason="photo attention",
+            )
         if last.is_bot_mentioned or last.is_reply_to_bot or "?" in last.text:
             return GatekeeperDecision(
                 action="reply",
                 urge=9,
                 target_message_id=last.message_id,
+                image_descriptions=image_descriptions,
                 reason="mention, reply-to-bot, or question",
             )
         if "!" in last.text or any(word in lower for word in self.HOT_KEYWORDS):
@@ -32,9 +45,15 @@ class DummyLLMProvider:
                 urge=6,
                 emoji="👀",
                 target_message_id=last.message_id,
+                image_descriptions=image_descriptions,
                 reason="exclamation or hot keyword",
             )
-        return GatekeeperDecision(action="ignore", urge=1, reason="ordinary chatter")
+        return GatekeeperDecision(
+            action="ignore",
+            urge=1,
+            image_descriptions=image_descriptions,
+            reason="ordinary chatter",
+        )
 
     async def generate_reply(
         self, ctx: ChatContext, decision: GatekeeperDecision

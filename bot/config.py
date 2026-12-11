@@ -26,6 +26,8 @@ class AppConfig(BaseModel):
     default_persona: str = "default"
     timezone: str = "Europe/Helsinki"
     bot_username: str = "friend_dev_bot"
+    stt_enabled: bool = True
+    openrouter_stt_model: str = "openai/whisper-large-v3-turbo"
 
 
 def _integer_set(raw: str | None, name: str) -> frozenset[int]:
@@ -65,6 +67,8 @@ def load_config(
         raise ConfigError("OPENROUTER_API_KEY is required when LLM_MODE=openrouter")
 
     username = values.get("BOT_USERNAME", "friend_dev_bot").lstrip("@")
+    stt_raw = values.get("STT_ENABLED", "true").strip().lower()
+    stt_enabled = stt_raw in {"1", "true", "yes", "on"}
     return AppConfig(
         llm_mode=llm_mode,
         tg_bot_token=token,
@@ -87,4 +91,8 @@ def load_config(
         default_persona=values.get("DEFAULT_PERSONA", "default"),
         timezone=values.get("TIMEZONE", "Europe/Helsinki"),
         bot_username=username,
+        stt_enabled=stt_enabled,
+        openrouter_stt_model=values.get(
+            "OPENROUTER_STT_MODEL", "openai/whisper-large-v3-turbo"
+        ),
     )

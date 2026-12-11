@@ -1,21 +1,25 @@
 import asyncio
 
 from bot.contracts import (
+    AudioTranscriber,
     ChatContext,
     ChatSink,
     Clock,
     GatekeeperDecision,
     IncomingMessage,
     LLMProvider,
+    MediaFetcher,
 )
+from bot.media_stt import hydrate_media_transcripts
 from bot.memory_store import MemoryStore
 from bot.persona import PersonaRegistry
 from bot.policy import SocialPolicy
 from bot.storage import SQLiteStorage
+from bot.vision import hydrate_visual_inputs
 
 
 class BotEngine:
-    def __init__(self, storage: SQLiteStorage, persona_registry: PersonaRegistry, llm: LLMProvider, sink: ChatSink, clock: Clock, *, bot_user_id: int = 0, bot_username: str = "friend_dev_bot", context_limit: int = 20, policy: SocialPolicy | None = None, auto_schedule: bool = False, memory_store: MemoryStore | None = None) -> None:
+    def __init__(self, storage: SQLiteStorage, persona_registry: PersonaRegistry, llm: LLMProvider, sink: ChatSink, clock: Clock, *, bot_user_id: int = 0, bot_username: str = "friend_dev_bot", context_limit: int = 20, policy: SocialPolicy | None = None, auto_schedule: bool = False, memory_store: MemoryStore | None = None, media_fetcher: MediaFetcher | None = None, transcriber: AudioTranscriber | None = None) -> None:
         self.storage, self.persona_registry = storage, persona_registry
         self.llm, self.sink, self.clock = llm, sink, clock
         self.bot_user_id, self.bot_username = bot_user_id, bot_username.lstrip("@")
@@ -23,6 +27,8 @@ class BotEngine:
         self.policy = policy or SocialPolicy()
         self.auto_schedule = auto_schedule
         self.memory_store = memory_store
+        self.media_fetcher = media_fetcher
+        self.transcriber = transcriber
         self._timers: dict[int, asyncio.Task[None]] = {}
         self._bot_sequences: dict[int, int] = {}
     async def enqueue_message(self, msg: IncomingMessage) -> GatekeeperDecision | None:
@@ -75,13 +81,31 @@ class BotEngine:
         self.policy.clear_batch(chat_id)
         persona = self.persona_registry.current
         recent = self.storage.get_recent_messages(chat_id, self.context_limit)
+        if recent:
+            latest = recent[-1]
+            parent_id = latest.reply_to_message_id
+            if parent_id is not None and not any(
+                message.message_id == parent_id for message in recent
+            ):
+                parent = self.storage.get_message_by_id(chat_id, parent_id)
+                if parent and (parent.photo_file_id or parent.image_summary or parent.media_kind in ("voice", "audio", "video", "video_note")):
+                    recent = [parent, *recent]
         weekly_digest, monthly_lore, relevant = "", "", []
         if self.memory_store is not None:
             self.memory_store.seed_initial_stances(chat_id, persona, now)
             weekly_digest, monthly_lore, _ = self.memory_store.get_digests(chat_id)
             relevant = self.memory_store.get_relevant_stances(chat_id, persona.slug, recent)
-        ctx = ChatContext(chat_id=chat_id, persona=persona, recent_messages=recent, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, energy=self.policy.current_energy(chat_id, now))
+        recent = await hydrate_media_transcripts(chat_id, recent, self.storage, self.media_fetcher, self.transcriber)
+        visuals = await hydrate_visual_inputs(recent, self.media_fetcher)
+        ctx = ChatContext(chat_id=chat_id, persona=persona, recent_messages=recent, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, energy=self.policy.current_energy(chat_id, now), visual_inputs=visuals)
         raw = await self.llm.decide_gatekeeper(ctx)
+        updated = False
+        for message_id, description in raw.image_descriptions.items():
+            if self.storage.update_image_summary(chat_id, message_id, description):
+                updated = True
+        if updated:
+            recent = self.storage.get_recent_messages(chat_id, self.context_limit)
+            ctx = ctx.model_copy(update={"recent_messages": recent})
         decision = self.policy.apply_energy_gate(chat_id, raw, self.clock.now(), hard_trigger=hard)
         target = decision.target_message_id if decision.target_message_id is not None else fallback
         await self._execute(chat_id, ctx, decision, target)

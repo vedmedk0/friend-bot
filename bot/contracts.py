@@ -2,6 +2,8 @@ from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+MediaKind = Literal["photo", "sticker", "voice", "audio", "video", "video_note"]
+
 
 class IncomingMessage(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -15,6 +17,19 @@ class IncomingMessage(BaseModel):
     reply_to_message_id: int | None = None
     is_bot_mentioned: bool = False
     is_reply_to_bot: bool = False
+    photo_file_id: str | None = None
+    image_summary: str | None = None
+    media_kind: MediaKind | None = None
+    media_file_id: str | None = None
+    media_duration: int | None = None
+    media_format: str | None = None
+    media_transcript: str | None = None
+
+
+class VisualInput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    message_id: int
+    data_url: str
 
 
 class PersonaConfig(BaseModel):
@@ -54,6 +69,7 @@ class ChatContext(BaseModel):
     relevant_stances: list[StanceRecord] = Field(default_factory=list)
     recalled_memories: list[MemoryItem] = Field(default_factory=list)
     energy: float = Field(default=1.0, ge=0.0, le=1.0)
+    visual_inputs: list[VisualInput] = Field(default_factory=list)
 
 
 class GatekeeperDecision(BaseModel):
@@ -63,6 +79,7 @@ class GatekeeperDecision(BaseModel):
     target_message_id: int | None = None
     memory_query: str | None = None
     reason: str = ""
+    image_descriptions: dict[int, str] = Field(default_factory=dict)
 
 
 class SilenceCheckDecision(BaseModel):
@@ -103,6 +120,18 @@ class ChatSink(Protocol):
     ) -> None: ...
 
     async def send_reaction(self, chat_id: int, message_id: int, emoji: str) -> None: ...
+
+
+@runtime_checkable
+class MediaFetcher(Protocol):
+    async def fetch_image_data_url(self, file_id: str) -> str | None: ...
+
+    async def fetch_media_bytes(self, file_id: str) -> bytes | None: ...
+
+
+@runtime_checkable
+class AudioTranscriber(Protocol):
+    async def transcribe(self, audio_bytes: bytes, audio_format: str) -> str | None: ...
 
 
 @runtime_checkable

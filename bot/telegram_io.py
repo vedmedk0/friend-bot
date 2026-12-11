@@ -1,3 +1,4 @@
+import io
 import logging
 from datetime import datetime
 from typing import Any, Protocol
@@ -6,8 +7,10 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import ReactionTypeEmoji
 
 from bot.contracts import IncomingMessage
+from bot.media_stt import MAX_STT_BYTES, extract_telegram_media_meta
 from bot.reactions import normalize_reaction
 from bot.storage import SQLiteStorage
+from bot.vision import encode_jpeg_data_url, pick_telegram_photo_file_id
 
 logger = logging.getLogger(__name__)
 
@@ -16,11 +19,31 @@ class TelegramBotLike(Protocol):
     async def send_chat_action(self, *, chat_id: int, action: str) -> Any: ...
     async def send_message(self, *, chat_id: int, text: str, reply_to_message_id: int | None = None) -> Any: ...
     async def set_message_reaction(self, *, chat_id: int, message_id: int, reaction: list[Any]) -> Any: ...
+    async def download(self, file: Any, destination: Any = None) -> Any: ...
 
 
 class TelegramSink:
     def __init__(self, bot: TelegramBotLike) -> None:
         self.bot = bot
+
+    async def fetch_image_data_url(self, file_id: str) -> str | None:
+        buf = io.BytesIO()
+        try:
+            await self.bot.download(file_id, destination=buf)
+            return encode_jpeg_data_url(buf.getvalue())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to download Telegram image: %s", exc)
+            return None
+
+    async def fetch_media_bytes(self, file_id: str) -> bytes | None:
+        buf = io.BytesIO()
+        try:
+            await self.bot.download(file_id, destination=buf)
+            data = buf.getvalue()
+            return data if data and len(data) <= MAX_STT_BYTES else None
+        except TelegramAPIError as exc:
+            logger.warning("Failed to download Telegram media: %s", exc)
+            return None
 
     async def send_typing(self, chat_id: int) -> None:
         try:
@@ -64,9 +87,24 @@ def map_telegram_message(tg_msg: Any, *, bot_id: int, bot_username: str, storage
     user = getattr(tg_msg, "from_user", None)
     if user is None or getattr(user, "is_bot", False):
         return None
+    photo_file_id = pick_telegram_photo_file_id(getattr(tg_msg, "photo", None))
+    sticker = getattr(tg_msg, "sticker", None)
     raw = (getattr(tg_msg, "text", None) or getattr(tg_msg, "caption", None) or "").strip()
+    meta = {}
+    if any(getattr(tg_msg, name, None) is not None
+           for name in ("voice", "audio", "video_note", "video")):
+        meta = extract_telegram_media_meta(tg_msg)
+        photo_file_id = photo_file_id or meta.get("photo_file_id")
+        if not raw:
+            raw = meta.get("fallback_text", "")
     if not raw:
-        return None
+        if photo_file_id is not None:
+            raw = "[photo]"
+        elif sticker is not None:
+            emoji = getattr(sticker, "emoji", None) or ""
+            raw = f"[sent {emoji} sticker]".replace("  ", " ")
+        else:
+            return None
     user_id = int(user.id)
     username = getattr(user, "username", None) or ""
     first, last = getattr(user, "first_name", None) or "", getattr(user, "last_name", None) or ""
@@ -83,4 +121,11 @@ def map_telegram_message(tg_msg: Any, *, bot_id: int, bot_username: str, storage
     entities = list(getattr(tg_msg, "entities", None) or []) + list(getattr(tg_msg, "caption_entities", None) or [])
     if any(getattr(entity, "type", None) == "text_mention" and getattr(getattr(entity, "user", None), "id", None) == bot_id for entity in entities):
         is_mention = True
-    return IncomingMessage(chat_id=tg_msg.chat.id, message_id=tg_msg.message_id, user_id=user_id, username=username, display_name=display, text=raw, timestamp=timestamp, reply_to_message_id=reply_id, is_bot_mentioned=is_mention, is_reply_to_bot=is_reply)
+    return IncomingMessage(chat_id=tg_msg.chat.id, message_id=tg_msg.message_id,
+        user_id=user_id, username=username, display_name=display, text=raw,
+        timestamp=timestamp, reply_to_message_id=reply_id,
+        is_bot_mentioned=is_mention, is_reply_to_bot=is_reply,
+        photo_file_id=photo_file_id,
+        media_kind=meta.get("media_kind"), media_file_id=meta.get("media_file_id"),
+        media_duration=meta.get("media_duration"), media_format=meta.get("media_format"),
+        media_transcript=meta.get("media_transcript"))

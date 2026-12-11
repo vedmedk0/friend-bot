@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 from bot.contracts import (
     ChatContext,
@@ -7,12 +8,12 @@ from bot.contracts import (
     PersonaConfig,
     StanceRecord,
 )
+from bot.media_stt import format_media_tag
 
 ALLOWED_PROMPT_EMOJIS = (
     "👍 👎 ❤ 🔥 👏 😁 🤔 🤯 😱 🎉 🤩 🙏 👌 🤡 👀 💯 🤣 ⚡ 🏆 "
     "😭 🗿 😎 🤷 🫡 🤝"
 )
-
 
 def format_transcript(messages: list[IncomingMessage]) -> str:
     if not messages:
@@ -24,8 +25,13 @@ def format_transcript(messages: list[IncomingMessage]) -> str:
                  if message.reply_to_message_id is not None else "")
         mention = (" [MENTIONED_YOU]"
                    if message.is_bot_mentioned or message.is_reply_to_bot else "")
+        text = message.text
+        if message.media_kind is not None or message.photo_file_id:
+            tag = format_media_tag(message)
+            placeholders = {"[photo]", "[voice message]", "[audio]", "[video]", "[video message]"}
+            text = tag if text in placeholders else f"{tag} {text}"
         lines.append(f"[msg#{message.message_id}]{reply}{mention} "
-                     f"{speaker}: {message.text}")
+                     f"{speaker}: {text}")
     return "\n".join(lines)
 
 
@@ -54,7 +60,7 @@ def _stance_lines(ctx: ChatContext) -> str:
     return "\nrelevant_stances:\n" + json.dumps(values, ensure_ascii=False)
 
 
-def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, str]]:
+def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
     system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest)
     system += ("\nYou are the social intuition filter for a real human participant "
         "in a friends' Telegram group. Most ordinary chatter is ignore. Use react "
@@ -63,15 +69,30 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, str]]:
         "provoked, genuinely amused/annoyed, or holding a strong opinion. "
         'Output JSON-only matching {"action":"ignore"|"react"|"reply",'
         '"urge":0-10,"emoji":string|null,"target_message_id":int|null,'
-        '"memory_query":string|null,"reason":string}')
+        '"memory_query":string|null,"reason":string,'
+        '"image_descriptions":{"<msg_id>":"concise factual 1-line description '
+        'of attached image"}}')
     user = f"energy: {ctx.energy:.2f}{_stance_lines(ctx)}\nrecent_messages:\n"
+    transcript = format_transcript(ctx.recent_messages)
+    if ctx.visual_inputs:
+        ids = ", ".join(f"msg#{visual.message_id}" for visual in ctx.visual_inputs)
+        user += transcript + f"\nAttached images in order: {ids}. Fill image_descriptions for them."
+        content: Any = [{"type": "text", "text": user}]
+        content += [{"type": "image_url", "image_url": {"url": visual.data_url}}
+                    for visual in ctx.visual_inputs]
+        return [{"role": "system", "content": system},
+                {"role": "user", "content": content}]
     return [{"role": "system", "content": system},
-            {"role": "user", "content": user + format_transcript(ctx.recent_messages)}]
+            {"role": "user", "content": user + transcript}]
 
 
 def build_actor_messages(ctx: ChatContext,
-                         decision: GatekeeperDecision) -> list[dict[str, str]]:
+                         decision: GatekeeperDecision) -> list[dict[str, Any]]:
     system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest)
+    system += ("\nUnplayable Media Rule: If a message shows video/audio couldn't load "
+               "or stream, NEVER mention being an AI or lacking audio/video support—"
+               "casually blame bad mobile data, Telegram buffering, or not having "
+               "headphones right now, and ask what happened or for a quick text summary.")
     system += ("\nIf a recalled memory starts with [fuzzy], treat it as a hazy "
                "half-forgotten memory (for example, \"didn't someone say something "
                "about...\") rather than stating it as a certain fact.")
@@ -88,8 +109,14 @@ def build_actor_messages(ctx: ChatContext,
     parts.append(f"gatekeeper_intent:\nreason: {decision.reason}\n"
                  f"target_message_id: {decision.target_message_id}")
     parts.append("recent_messages:\n" + format_transcript(ctx.recent_messages))
-    return [{"role": "system", "content": system},
-            {"role": "user", "content": "\n".join(part for part in parts if part)}]
+    user = "\n".join(part for part in parts if part)
+    if ctx.visual_inputs:
+        content: Any = [{"type": "text", "text": user}]
+        content += [{"type": "image_url", "image_url": {"url": visual.data_url}}
+                    for visual in ctx.visual_inputs]
+        return [{"role": "system", "content": system},
+                {"role": "user", "content": content}]
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
 def build_silence_messages(ctx: ChatContext,
