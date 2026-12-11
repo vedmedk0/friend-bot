@@ -5,6 +5,7 @@ from bot.clock import FakeClock, SystemClock
 from bot.contracts import (
     Clock,
     GatekeeperDecision,
+    SilenceCheckDecision,
     StanceRecord,
 )
 
@@ -31,10 +32,17 @@ async def test_fake_clock_sleep() -> None:
 
 
 def test_gatekeeper_urge_bounds() -> None:
-    with pytest.raises(ValidationError):
-        GatekeeperDecision(urge=-1)
-    with pytest.raises(ValidationError):
-        GatekeeperDecision(urge=11)
+    assert GatekeeperDecision(urge=-1).urge == 0
+    assert GatekeeperDecision(urge=11).urge == 10
+
+
+def test_decision_coercions_for_llm_formatting() -> None:
+    decision = GatekeeperDecision.model_validate(
+        {"action": "reply", "urge": 7.6, "image_descriptions": {"msg#104": "a cat"}}
+    )
+    assert decision.urge == 8
+    assert decision.image_descriptions == {104: "a cat"}
+    assert SilenceCheckDecision.model_validate({"urge": 7.6}).urge == 8
 
 
 def test_stance_affinity_bounds() -> None:

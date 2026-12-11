@@ -35,3 +35,40 @@ def test_sqlite_storage(tmp_path: Path) -> None:
     assert storage.is_bot_message(-1, 3) is False
     assert storage.next_synthetic_message_id(-1) == 5
     storage.close()
+
+
+def test_storage_preserves_forwarding_and_bot_fields() -> None:
+    storage = SQLiteStorage(":memory:")
+    message = make_message(10, 1, "forwarded", 100.0).model_copy(
+        update={"is_from_bot": True, "forwarded_from": "Alice"}
+    )
+
+    assert storage.save_message(message)
+    loaded = storage.get_message_by_id(10, 1)
+    assert loaded is not None
+    assert loaded.is_from_bot is True
+    assert loaded.forwarded_from == "Alice"
+    storage.close()
+
+
+def test_get_messages_since_returns_most_recent_limit_in_order() -> None:
+    storage = SQLiteStorage(":memory:")
+    for message_id in range(1, 306):
+        storage.save_message(make_message(10, message_id, str(message_id), float(message_id)))
+
+    messages = storage.get_messages_since(10, 0.0, limit=300)
+    assert [message.message_id for message in messages] == list(range(6, 306))
+    assert storage.get_messages_since(10, 0.0, limit=0) == []
+    storage.close()
+
+
+def test_negative_message_ids_and_known_chats() -> None:
+    storage = SQLiteStorage(":memory:")
+    for expected in (-1, -2, -3):
+        message = make_message(10, storage.next_negative_message_id(10), str(expected), 1.0)
+        assert message.message_id == expected
+        assert storage.save_message(message)
+
+    storage.save_message(make_message(2, 1, "other chat", 1.0))
+    assert storage.get_known_chat_ids() == [2, 10]
+    storage.close()

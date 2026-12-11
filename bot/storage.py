@@ -27,6 +27,7 @@ class SQLiteStorage:
             "is_bot_mentioned INTEGER NOT NULL DEFAULT 0,"
             "is_reply_to_bot INTEGER NOT NULL DEFAULT 0,"
             "is_from_bot INTEGER NOT NULL DEFAULT 0,"
+            "forwarded_from TEXT,"
             "photo_file_id TEXT,image_summary TEXT,"
             "media_kind TEXT,media_file_id TEXT,media_duration INTEGER,"
             "media_format TEXT,media_transcript TEXT,"
@@ -52,13 +53,14 @@ class SQLiteStorage:
         cursor = self._conn.execute(
             "INSERT OR IGNORE INTO messages (chat_id,message_id,user_id,username,"
             "display_name,text,timestamp,reply_to_message_id,is_bot_mentioned,"
-            "is_reply_to_bot,is_from_bot,photo_file_id,image_summary,"
+            "is_reply_to_bot,is_from_bot,forwarded_from,photo_file_id,image_summary,"
             "media_kind,media_file_id,media_duration,media_format,media_transcript) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (msg.chat_id, msg.message_id, msg.user_id, msg.username, msg.display_name,
              msg.text, msg.timestamp, msg.reply_to_message_id,
              int(msg.is_bot_mentioned), int(msg.is_reply_to_bot),
-             int(is_from_bot), msg.photo_file_id, msg.image_summary,
+             int(is_from_bot or msg.is_from_bot), msg.forwarded_from,
+             msg.photo_file_id, msg.image_summary,
              msg.media_kind, msg.media_file_id, msg.media_duration,
              msg.media_format, msg.media_transcript),
         )
@@ -77,11 +79,13 @@ class SQLiteStorage:
     def get_messages_since(
         self, chat_id: int, since_ts: float, limit: int = 300
     ) -> list[IncomingMessage]:
+        if limit <= 0:
+            return []
         rows = self._conn.execute(
             "SELECT * FROM messages WHERE chat_id=? AND timestamp>? "
-            "ORDER BY timestamp ASC,id ASC LIMIT ?", (chat_id, since_ts, limit)
+            "ORDER BY timestamp DESC,id DESC LIMIT ?", (chat_id, since_ts, limit)
         ).fetchall()
-        return [self._map_row(row) for row in rows]
+        return [self._map_row(row) for row in reversed(rows)]
 
     def get_last_message_info(self, chat_id: int) -> tuple[float, bool] | None:
         row = self._conn.execute(
@@ -98,6 +102,8 @@ class SQLiteStorage:
             timestamp=row["timestamp"], reply_to_message_id=row["reply_to_message_id"],
             is_bot_mentioned=bool(row["is_bot_mentioned"]),
             is_reply_to_bot=bool(row["is_reply_to_bot"]),
+            is_from_bot=bool(row["is_from_bot"]),
+            forwarded_from=row["forwarded_from"],
             photo_file_id=row["photo_file_id"], image_summary=row["image_summary"],
             media_kind=row["media_kind"], media_file_id=row["media_file_id"],
             media_duration=row["media_duration"], media_format=row["media_format"],
@@ -152,6 +158,20 @@ class SQLiteStorage:
             "FROM messages WHERE chat_id=?", (chat_id,)
         ).fetchone()
         return int(row["next_id"])
+
+    def next_negative_message_id(self, chat_id: int) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MIN(message_id), 0) AS min_id FROM messages WHERE chat_id=?",
+            (chat_id,),
+        ).fetchone()
+        min_id = int(row["min_id"])
+        return (min_id - 1) if min_id < 0 else -1
+
+    def get_known_chat_ids(self) -> list[int]:
+        rows = self._conn.execute(
+            "SELECT DISTINCT chat_id FROM messages ORDER BY chat_id ASC"
+        ).fetchall()
+        return [int(row["chat_id"]) for row in rows]
 
     @property
     def conn(self) -> sqlite3.Connection:

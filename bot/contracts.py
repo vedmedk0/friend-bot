@@ -1,6 +1,7 @@
+import re
 from typing import Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 MediaKind = Literal["photo", "sticker", "voice", "audio", "video", "video_note"]
 
@@ -24,6 +25,8 @@ class IncomingMessage(BaseModel):
     media_duration: int | None = None
     media_format: str | None = None
     media_transcript: str | None = None
+    is_from_bot: bool = False
+    forwarded_from: str | None = None
 
 
 class VisualInput(BaseModel):
@@ -81,12 +84,47 @@ class GatekeeperDecision(BaseModel):
     reason: str = ""
     image_descriptions: dict[int, str] = Field(default_factory=dict)
 
+    @field_validator("urge", mode="before")
+    @classmethod
+    def _coerce_urge(cls, v: object) -> int:
+        if isinstance(v, (int, float)):
+            return max(0, min(10, round(float(v))))
+        if isinstance(v, str) and v.strip():
+            return max(0, min(10, round(float(v.strip()))))
+        return 0
+
+    @field_validator("image_descriptions", mode="before")
+    @classmethod
+    def _coerce_image_keys(cls, v: object) -> dict[int, str]:
+        if not isinstance(v, dict):
+            return {}
+        cleaned: dict[int, str] = {}
+        for raw_key, desc in v.items():
+            if not isinstance(desc, str) or not desc.strip():
+                continue
+            if isinstance(raw_key, int):
+                cleaned[raw_key] = desc.strip()
+            elif isinstance(raw_key, str):
+                match = re.search(r"-?\d+", raw_key)
+                if match:
+                    cleaned[int(match.group(0))] = desc.strip()
+        return cleaned
+
 
 class SilenceCheckDecision(BaseModel):
     should_speak: bool = False
     urge: int = Field(default=0, ge=0, le=10)
     opening_text: str | None = None
     reason: str = ""
+
+    @field_validator("urge", mode="before")
+    @classmethod
+    def _coerce_urge(cls, v: object) -> int:
+        if isinstance(v, (int, float)):
+            return max(0, min(10, round(float(v))))
+        if isinstance(v, str) and v.strip():
+            return max(0, min(10, round(float(v.strip()))))
+        return 0
 
 
 class NewMemoryCandidate(BaseModel):
