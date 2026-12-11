@@ -67,11 +67,11 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
         "choose ignore (or react only if caption/thumbnail/replies make the joke clear); "
         "never reply just to say media didn't load or ask for a summary. "
         "Messages marked (YOU) are your own earlier messages—never react or reply to your own (YOU) message. "
-        'Output JSON-only matching {"action":"ignore"|"react"|"reply",'
+        'Output only a single valid JSON object matching {"action":"ignore"|"react"|"reply",'
         '"urge":0-10,"direct_address":bool,"emoji":string|null,"target_message_id":int|null,'
         '"memory_query":string|null,"reason":string,'
         '"image_descriptions":{"<msg_id>":"concise factual 1-line description '
-        'of attached image"}} '
+        'of attached image"}}. Do not use markdown fences or add prose.'
         "Set memory_query to 2-4 keywords in the same language/script as the chat "
         "ONLY when recalling past group facts/events helps; otherwise null."
         " Set direct_address=true if a recent message addresses or replies to you "
@@ -152,9 +152,9 @@ def build_silence_messages(ctx: ChatContext, hours_quiet: float) -> list[dict[st
         include_initial_stances=not ctx.stances_seeded, include_monthly_lore=True)
     system += ("\nDecide if there is a natural open loop, callback, or provocative "
         "take worth dropping into a quiet friend group. Stay quiet unless urge >= 7. "
-        'Output JSON-only: {"should_speak":bool,"urge":0-10,'
-        '"opening_text":string|null,"reason":string}')
-    system += _human_reply_rules(ctx.persona)
+        'Output only a single valid JSON object: {"should_speak":bool,"urge":0-10,'
+        '"opening_text":string|null,"reason":string}. Do not use markdown fences '
+        "or add prose.")
     user = (f"hours_quiet: {hours_quiet:.1f}{_stance_lines(ctx)}\nrecent_messages:\n"
             + format_transcript(
                 ctx.recent_messages,
@@ -178,7 +178,8 @@ def build_reflection_messages(persona: PersonaConfig, day_messages: list[Incomin
         'monthly_lore, objective 3rd-person atomic new_memories [{"text":...,'
         f'"salience":1-10,"supersedes_memory_id":int|null}}], and subjective stance_updates from {persona.name}\'s '
         '[{"entity":...,"entity_type":"user"|"topic","affinity":-1.0..1.0,'
-        '"opinion":...,"flexibility":0.0..1.0}]. Output JSON-only. '
+        '"opinion":...,"flexibility":0.0..1.0}]. Output only a single valid JSON object. '
+        "Do not use markdown fences or add prose. "
         "Set monthly_lore to null unless durable long-term lore changed today; "
         "if updating, preserve still-relevant facts from existing_monthly_lore. "
         "Do not duplicate existing_memories; if an existing memory changed or was "

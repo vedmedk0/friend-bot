@@ -193,6 +193,21 @@ def test_reflection_prompt_includes_memory_ids_and_dedup_instruction() -> None:
     assert "Do not duplicate existing_memories" in messages[0]["content"]
 
 
+def test_json_prompts_require_a_single_unfenced_json_object() -> None:
+    ctx = context(2, 1.0)
+    reflection = build_reflection_messages(persona(), ctx.recent_messages, "", [])
+    for messages in (
+        build_gatekeeper_messages(ctx),
+        build_silence_messages(ctx, 12.0),
+        reflection,
+    ):
+        prompt = messages[0]["content"]
+        assert "JSON" in prompt
+        assert "single valid JSON object" in prompt
+        assert "Do not use markdown fences or add prose" in prompt
+    assert "Output ONLY raw chat message text" not in build_silence_messages(ctx, 12.0)[0]["content"]
+
+
 def test_actor_only_attaches_target_relevant_images() -> None:
     older_photo = message(1).model_copy(update={"photo_file_id": "photo:old"})
     ctx = context(15, 1.0).model_copy(update={
@@ -250,7 +265,10 @@ async def test_gatekeeper_parses_fenced_json_and_filters_emojis() -> None:
     assert decision.emoji == "❤"
     assert requests[0].headers["Authorization"] == "Bearer secret"
     assert json.loads(requests[0].content)["model"] == "deepseek/deepseek-v4.1-flash-1017"
-    assert json.loads(requests[0].content)["max_tokens"] == 250
+    assert json.loads(requests[0].content)["max_tokens"] == 1024
+    assert json.loads(requests[0].content)["reasoning"] == {"enabled": False}
+    assert json.loads(requests[0].content)["provider"] == {"require_parameters": True}
+    assert json.loads(requests[0].content)["plugins"] == [{"id": "response-healing"}]
     dropped = await provider.decide_gatekeeper(ctx)
     assert dropped.action == "ignore"
     await provider.aclose()
@@ -278,10 +296,12 @@ async def test_actor_reply_cleans_quotes_and_speaker_prefix() -> None:
 @pytest.mark.asyncio
 async def test_fail_closed_on_402_and_garbage_output() -> None:
     call = 0
+    payloads = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal call
         call += 1
+        payloads.append(json.loads(request.content))
         if call == 1:
             return httpx.Response(402, json={"error": "spend cap"})
         return httpx.Response(
@@ -302,6 +322,105 @@ async def test_fail_closed_on_402_and_garbage_output() -> None:
         ctx.persona, ctx.recent_messages, "existing digest", []
     )
     assert reflection.weekly_digest == "existing digest"
+    assert [payload["max_tokens"] for payload in payloads] == [1024, 350, 1024, 4096]
+    assert all(payload["reasoning"] == {"enabled": False} for payload in payloads)
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_json_openrouter_payload_and_non_openrouter_routing_options() -> None:
+    payloads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterLLMProvider(api_key="key", http_client=client)
+    await provider._chat(
+        model="model", messages=[], temperature=0, max_tokens=10, json_mode=True
+    )
+    payload = payloads.pop()
+    assert payload["reasoning"] == {"enabled": False}
+    assert payload["response_format"] == {"type": "json_object"}
+    assert payload["provider"] == {"require_parameters": True}
+    assert payload["plugins"] == [{"id": "response-healing"}]
+    await provider.aclose()
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterLLMProvider(
+        api_key="key", base_url="https://example.com/v1", http_client=client
+    )
+    await provider._chat(
+        model="model", messages=[], temperature=0, max_tokens=10, json_mode=True
+    )
+    payload = payloads.pop()
+    assert payload["response_format"] == {"type": "json_object"}
+    assert "provider" not in payload
+    assert "plugins" not in payload
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_http_200_upstream_error_fails_closed() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"error": {"message": "Provider error", "code": 502}},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterLLMProvider(api_key="key", http_client=client)
+    assert (await provider.decide_gatekeeper(context(2, 1.0))).action == "ignore"
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_empty_json_completion_with_reasoning_logs_and_fails_closed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{
+                    "finish_reason": "length",
+                    "message": {"content": None, "reasoning": "thinking"},
+                }]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterLLMProvider(api_key="key", http_client=client)
+    assert (await provider.decide_gatekeeper(context(2, 1.0))).action == "ignore"
+    assert "anomalous completion" in caplog.text
+    assert "reasoning=True" in caplog.text
+    assert "gatekeeper failed closed" in caplog.text
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gatekeeper_parses_text_blocks_in_list_content() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{
+                    "message": {
+                        "content": [
+                            {"type": "image", "image_url": "ignored"},
+                            {"type": "text", "text": '{"action":"reply","urge":8}'},
+                        ]
+                    }
+                }]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterLLMProvider(api_key="key", http_client=client)
+    decision = await provider.decide_gatekeeper(context(2, 1.0))
+    assert decision.action == "reply"
+    assert decision.urge == 8
     await provider.aclose()
 
 

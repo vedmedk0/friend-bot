@@ -27,7 +27,7 @@ from bot.reactions import normalize_reaction
 from bot.text_match import loose_label_pattern
 
 logger = logging.getLogger(__name__)
-HTTP_ERRORS = (httpx.HTTPError, ValueError, ValidationError, KeyError, IndexError)
+HTTP_ERRORS = (httpx.HTTPError, ValueError, TypeError, ValidationError, KeyError, IndexError)
 def extract_json_object(raw: str) -> dict[str, Any]:
     text = raw.strip()
     if text.startswith("```"):
@@ -105,11 +105,17 @@ class OpenRouterLLMProvider:
             await self._client.aclose()
 
     async def _chat(self, *, model: str, messages: list[dict[str, Any]],
-                    temperature: float, max_tokens: int, json_mode: bool) -> str:
+                    temperature: float, max_tokens: int, json_mode: bool,
+                    disable_reasoning: bool = True) -> str:
         payload = {"model": model, "messages": messages,
                    "temperature": temperature, "max_tokens": max_tokens}
+        if disable_reasoning:
+            payload["reasoning"] = {"enabled": False}
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+            if "openrouter.ai" in self.base_url.lower():
+                payload["provider"] = {"require_parameters": True}
+                payload["plugins"] = [{"id": "response-healing"}]
         headers = {"Authorization": f"Bearer {self.api_key}",
                    "Content-Type": "application/json", "X-Title": "friend-bot"}
         response = await self._client.post(
@@ -119,16 +125,52 @@ class OpenRouterLLMProvider:
             logger.warning("OpenRouter credit/key spend limit reached (HTTP 402)")
         response.raise_for_status()
         data = response.json()
-        content = data["choices"][0]["message"]["content"]
-        return content if isinstance(content, str) else ""
+        if not isinstance(data, dict):
+            raise TypeError("OpenRouter returned invalid response payload")
+        if "error" in data:
+            raise ValueError(f"OpenRouter upstream error: {data['error']}")
+        choices = data.get("choices")
+        if not choices:
+            raise ValueError("OpenRouter returned empty choices")
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise TypeError("OpenRouter returned invalid choice")
+        finish_reason = choice.get("finish_reason")
+        message = choice.get("message") or {}
+        if not isinstance(message, dict):
+            message = {}
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = "".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text", ""), str)
+            )
+        else:
+            text = ""
+        if not text.strip() or (json_mode and finish_reason == "length"):
+            logger.warning(
+                "OpenRouter returned anomalous completion: model=%s "
+                "finish_reason=%s reasoning=%s text=%r",
+                model,
+                finish_reason,
+                bool(message.get("reasoning") or message.get("reasoning_content")),
+                text[:160],
+            )
+        return text
 
     async def decide_gatekeeper(self, ctx: ChatContext) -> GatekeeperDecision:
         if not ctx.recent_messages:
             return GatekeeperDecision(action="ignore", urge=0, reason="empty context")
+        raw = ""
         try:
             raw = await self._chat(model=self.gatekeeper_model,
                 messages=build_gatekeeper_messages(ctx), temperature=0.3,
-                max_tokens=450 if ctx.visual_inputs else 250, json_mode=True)
+                max_tokens=1024, json_mode=True, disable_reasoning=True)
             decision = GatekeeperDecision.model_validate(extract_json_object(raw))
             emoji = normalize_reaction(decision.emoji)
             if decision.action == "react" and emoji is None:
@@ -136,7 +178,7 @@ class OpenRouterLLMProvider:
                                           reason="dropped non-standard reaction")
             return decision.model_copy(update={"emoji": emoji})
         except HTTP_ERRORS as exc:
-            logger.warning("OpenRouter gatekeeper failed closed: %s", exc)
+            logger.warning("OpenRouter gatekeeper failed closed: %s raw=%r", exc, raw[:200])
             return GatekeeperDecision(action="ignore", urge=0, reason="openrouter_error")
 
     async def generate_reply(self, ctx: ChatContext,
@@ -144,7 +186,7 @@ class OpenRouterLLMProvider:
         try:
             raw = await self._chat(model=self.actor_model,
                 messages=build_actor_messages(ctx, decision), temperature=0.85,
-                max_tokens=180, json_mode=False)
+                max_tokens=350, json_mode=False, disable_reasoning=True)
             reply = clean_actor_reply(raw, ctx.persona.name, ctx.bot_username, ctx.persona.aliases)
             if "forgot json" in reply.lower():
                 return ""
@@ -155,13 +197,15 @@ class OpenRouterLLMProvider:
 
     async def decide_silence_breaker(
         self, ctx: ChatContext, hours_quiet: float) -> SilenceCheckDecision:
+        raw = ""
         try:
             raw = await self._chat(model=self.gatekeeper_model,
                 messages=build_silence_messages(ctx, hours_quiet),
-                temperature=0.5, max_tokens=220, json_mode=True)
+                temperature=0.5, max_tokens=1024, json_mode=True,
+                disable_reasoning=True)
             return SilenceCheckDecision.model_validate(extract_json_object(raw))
         except HTTP_ERRORS as exc:
-            logger.warning("OpenRouter silence check failed closed: %s", exc)
+            logger.warning("OpenRouter silence check failed closed: %s raw=%r", exc, raw[:200])
             return SilenceCheckDecision(should_speak=False, urge=0,
                                         reason="openrouter_error")
 
@@ -172,16 +216,18 @@ class OpenRouterLLMProvider:
         existing_memories: list[MemoryItem] | None = None) -> NightlyReflectionResult:
         if not day_messages:
             return NightlyReflectionResult(weekly_digest=current_weekly_digest)
+        raw = ""
         try:
             raw = await self._chat(model=self.actor_model,
                 messages=build_reflection_messages(persona, day_messages,
                     current_weekly_digest, current_stances,
                     current_monthly_lore=current_monthly_lore,
                     existing_memories=existing_memories),
-                temperature=0.3, max_tokens=1800, json_mode=True)
+                temperature=0.3, max_tokens=4096, json_mode=True,
+                disable_reasoning=True)
             return NightlyReflectionResult.model_validate(extract_json_object(raw))
         except HTTP_ERRORS as exc:
-            logger.warning("OpenRouter reflection failed closed: %s", exc)
+            logger.warning("OpenRouter reflection failed closed: %s raw=%r", exc, raw[:200])
             return NightlyReflectionResult(
                 weekly_digest=current_weekly_digest, reflection_failed=True
             )

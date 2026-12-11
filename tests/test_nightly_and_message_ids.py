@@ -98,7 +98,7 @@ async def test_openrouter_reflection_failure_retries_without_decay_or_checkpoint
     await jobs.tick_chat(1)
 
     assert len(requests) == 2
-    assert all(request["max_tokens"] == 1800 for request in requests)
+    assert all(request["max_tokens"] == 4096 for request in requests)
     for request in requests:
         prompt = request["messages"]
         assert "day message to reflect" in prompt[1]["content"]
