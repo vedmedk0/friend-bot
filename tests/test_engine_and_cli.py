@@ -86,6 +86,27 @@ async def test_duplicate_guard(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_handle_message_persists_persona_name_as_mention(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "hard-trigger.db")
+    personas = PersonaRegistry(Path("personas"))
+    fixture = FixtureLLMProvider([GatekeeperDecision(action="ignore")])
+    engine = BotEngine(
+        storage,
+        personas,
+        fixture,
+        ConsoleSink(printer=lambda _line: None),
+        FakeClock(initial_time=100.0),
+    )
+
+    await engine.handle_message(message(-1, 1, "Mika, what do you think?"))
+
+    stored = storage.get_message_by_id(-1, 1)
+    assert stored is not None and stored.is_bot_mentioned
+    assert fixture.gatekeeper_calls[0].recent_messages[0].is_bot_mentioned
+    storage.close()
+
+
+@pytest.mark.asyncio
 async def test_cli_end_to_end(tmp_path: Path) -> None:
     storage = SQLiteStorage(tmp_path / "cli.db")
     personas = PersonaRegistry(Path("personas"))

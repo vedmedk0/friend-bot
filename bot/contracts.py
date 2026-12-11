@@ -66,6 +66,9 @@ class MemoryItem(BaseModel):
 class ChatContext(BaseModel):
     chat_id: int
     persona: PersonaConfig
+    bot_username: str = ""
+    timezone: str = "Europe/Helsinki"
+    now_ts: float | None = None
     recent_messages: list[IncomingMessage] = Field(default_factory=list)
     weekly_digest: str = ""
     monthly_lore: str = ""

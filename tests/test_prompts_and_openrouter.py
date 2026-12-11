@@ -16,7 +16,12 @@ from bot.contracts import (
     VisualInput,
 )
 from bot.llm_openrouter import OpenRouterLLMProvider, clean_actor_reply
-from bot.prompts import build_actor_messages, build_gatekeeper_messages
+from bot.prompts import (
+    build_actor_messages,
+    build_gatekeeper_messages,
+    build_silence_messages,
+    format_transcript,
+)
 from bot.telegram_app import create_llm_provider, run_polling
 
 
@@ -68,6 +73,92 @@ def test_static_system_prefix_identical_across_turns() -> None:
     assert actor1[0]["content"] == actor2[0]["content"]
     assert "message 5" in gate2[1]["content"]
     assert "energy: 0.40" in gate2[1]["content"]
+
+
+def test_transcript_formats_self_names_timestamps_and_gaps() -> None:
+    bot_message = message(5, "earlier point").model_copy(
+        update={
+            "username": "friend_dev_bot",
+            "display_name": "Pekka",
+            "is_from_bot": True,
+            "is_bot_mentioned": True,
+            "timestamp": 1_704_067_200.0,
+        }
+    )
+    later_message = message(6, "new topic").model_copy(
+        update={
+            "username": "alex123",
+            "timestamp": bot_message.timestamp + 14 * 3600,
+        }
+    )
+
+    transcript = format_transcript(
+        [bot_message, later_message],
+        persona_name="Pekka",
+        bot_username="@friend_dev_bot",
+        timezone="UTC",
+    )
+
+    assert "[00:00] [msg#5] Pekka (YOU): earlier point" in transcript
+    assert "[MENTIONED_YOU]" not in transcript.splitlines()[0]
+    assert "--- 14h later ---" in transcript
+    assert "Alex (@alex123): new topic" in transcript
+
+
+def test_transcript_formats_forward_attribution_and_reflection_media() -> None:
+    forwarded = message(1, "check this").model_copy(
+        update={"forwarded_from": "Original Sender", "is_bot_mentioned": True}
+    )
+    video = message(2, "[video]").model_copy(
+        update={"media_kind": "video", "timestamp": 2.0}
+    )
+    voice = message(3, "[audio]").model_copy(
+        update={"media_kind": "audio", "timestamp": 3.0}
+    )
+
+    transcript = format_transcript(
+        [forwarded, video, voice],
+        persona_name="Pekka",
+        for_reflection=True,
+    )
+
+    assert "[forwarded from Original Sender] check this" in transcript
+    assert "[MENTIONED_YOU]" in transcript
+    assert "[msg#2] Alex: [video]" in transcript
+    assert "[voice message]" in transcript
+    assert "couldn't stream on network" not in transcript
+    assert "couldn't load" not in transcript
+
+
+def test_chat_prompts_include_local_time_and_self_context() -> None:
+    bot_message = message(1, "same old joke").model_copy(
+        update={
+            "username": "friend_dev_bot",
+            "display_name": "Pekka",
+            "is_from_bot": True,
+            "timestamp": 1_704_067_200.0,
+        }
+    )
+    ctx = context(1, 1.0).model_copy(
+        update={
+            "bot_username": "friend_dev_bot",
+            "timezone": "UTC",
+            "now_ts": 1_704_067_200.0,
+            "recent_messages": [bot_message],
+        }
+    )
+    decision = GatekeeperDecision(action="reply", urge=8)
+
+    gatekeeper = build_gatekeeper_messages(ctx)
+    actor = build_actor_messages(ctx, decision)
+    silence = build_silence_messages(ctx, 12.0)
+
+    assert "current_local_time: 2024-01-01 00:00 (Monday, UTC)" in gatekeeper[1]["content"]
+    assert "current_local_time: 2024-01-01 00:00 (Monday, UTC)" in actor[1]["content"]
+    assert "current_local_time: 2024-01-01 00:00 (Monday, UTC)" in silence[1]["content"]
+    assert "Mika (YOU)" in actor[1]["content"]
+    assert "never react or reply to your own (YOU) message" in gatekeeper[0]["content"]
+    assert "rather than raw @handles" in actor[0]["content"]
 
 
 def test_actor_only_attaches_target_relevant_images() -> None:

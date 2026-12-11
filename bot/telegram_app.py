@@ -146,7 +146,7 @@ async def run_polling(config: AppConfig | None = None) -> None:
         bot_username = me.username or cfg.bot_username
         memory_store = MemoryStore(storage.conn)
         sink = TelegramSink(bot)
-        engine = BotEngine(storage, personas, llm, sink, SystemClock(), bot_user_id=me.id, bot_username=bot_username, auto_schedule=True, memory_store=memory_store, media_fetcher=sink, transcriber=transcriber)
+        engine = BotEngine(storage, personas, llm, sink, SystemClock(), bot_user_id=me.id, bot_username=bot_username, timezone=cfg.timezone, auto_schedule=True, memory_store=memory_store, media_fetcher=sink, transcriber=transcriber)
         jobs = BotJobs(storage=storage, memory_store=memory_store, persona_registry=personas, llm=llm, sink=engine.sink, clock=engine.clock, policy=engine.policy, config=JobsConfig(timezone=cfg.timezone), bot_user_id=me.id, bot_username=bot_username)
         app = TelegramApp(cfg, engine, personas, me.id, bot_username, jobs=jobs)
         initial_chats = {

@@ -106,7 +106,7 @@ class BotJobs:
         recent = self.storage.get_recent_messages(chat_id, 15)
         weekly, monthly, _ = self.memory_store.get_digests(chat_id)
         stances = self.memory_store.get_relevant_stances(chat_id, persona.slug, recent)
-        ctx = ChatContext(chat_id=chat_id, persona=persona, recent_messages=recent, weekly_digest=weekly, monthly_lore=monthly, relevant_stances=stances, energy=self.policy.current_energy(chat_id, now))
+        ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.config.timezone, now_ts=now, recent_messages=recent, weekly_digest=weekly, monthly_lore=monthly, relevant_stances=stances, energy=self.policy.current_energy(chat_id, now))
         decision = await self.llm.decide_silence_breaker(ctx, hours_quiet)
         self._next_quiet_target[chat_id] = self._rng.uniform(self.config.min_quiet_hours, self.config.max_quiet_hours)
         text = (decision.opening_text or "").strip()

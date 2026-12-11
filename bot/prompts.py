@@ -1,29 +1,23 @@
 import json  # isort: skip_file
+from datetime import datetime
 from typing import Any
 
 from bot.contracts import (ChatContext, GatekeeperDecision, IncomingMessage,
                            PersonaConfig, StanceRecord)
-from bot.media_stt import format_media_tag
+from bot.transcript import format_transcript, _resolve_timezone
 from bot.vision import filter_actor_visual_inputs
 
 ALLOWED_PROMPT_EMOJIS = "👍 👎 ❤ 🔥 👏 😁 🤔 🤯 😱 🎉 🤩 🙏 👌 🤡 👀 💯 🤣 ⚡ 🏆 😭 🗿 😎 🤷 🫡 🤝"
 
 
-def format_transcript(messages: list[IncomingMessage]) -> str:
-    if not messages:
-        return "(no recent messages)"
-    lines = []
-    for message in messages:
-        speaker = f"@{message.username}" if message.username else message.display_name
-        reply = f" (reply->msg#{message.reply_to_message_id})" if message.reply_to_message_id is not None else ""
-        mention = " [MENTIONED_YOU]" if message.is_bot_mentioned or message.is_reply_to_bot else ""
-        text = message.text
-        if message.media_kind is not None or message.photo_file_id:
-            tag = format_media_tag(message)
-            placeholders = {"[photo]", "[GIF]", "[voice]", "[voice message]", "[audio]", "[video]", "[video note]", "[video message]"}
-            text = tag if text in placeholders else f"{tag} {text}"
-        lines.append(f"[msg#{message.message_id}]{reply}{mention} {speaker}: {text}")
-    return "\n".join(lines)
+def _current_local_time(ctx: ChatContext) -> str:
+    if ctx.now_ts is None:
+        return ""
+    local = datetime.fromtimestamp(ctx.now_ts, tz=_resolve_timezone(ctx.timezone))
+    return (
+        f"current_local_time: {local.strftime('%Y-%m-%d %H:%M')} "
+        f"({local.strftime('%A')}, {ctx.timezone})"
+    )
 
 
 def _base_persona_prefix(persona: PersonaConfig, monthly_lore: str = "", weekly_digest: str = "") -> str:
@@ -58,14 +52,23 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
         "If video/audio couldn't load or stream and has no [MENTIONED_YOU], "
         "choose ignore (or react only if caption/thumbnail/replies make the joke clear); "
         "never reply just to say media didn't load or ask for a summary. "
+        "Messages marked (YOU) are your own earlier messages—never react or reply to your own (YOU) message. "
         'Output JSON-only matching {"action":"ignore"|"react"|"reply",'
         '"urge":0-10,"emoji":string|null,"target_message_id":int|null,'
         '"memory_query":string|null,"reason":string,'
         '"image_descriptions":{"<msg_id>":"concise factual 1-line description '
         'of attached image"}}'
     )
+    current_time = _current_local_time(ctx)
     user = f"energy: {ctx.energy:.2f}{_stance_lines(ctx)}\nrecent_messages:\n"
-    transcript = format_transcript(ctx.recent_messages)
+    if current_time:
+        user = f"{current_time}\n{user}"
+    transcript = format_transcript(
+        ctx.recent_messages,
+        persona_name=ctx.persona.name,
+        bot_username=ctx.bot_username,
+        timezone=ctx.timezone,
+    )
     if ctx.visual_inputs:
         ids = ", ".join(str(visual.message_id) for visual in ctx.visual_inputs)
         user += (
@@ -93,6 +96,11 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
         "Telegram buffering, or no headphones right now—and do not repeat excuses if "
         "you already made one in recent_messages."
     )
+    system += (
+        "\nRefer to friends by their display/first name rather than raw @handles "
+        "unless tagging someone absent. Do not repeat a point or joke you already "
+        "made in a (YOU) message."
+    )
     system += ("\nIf a recalled memory starts with [fuzzy], treat it as a hazy "
                "half-forgotten memory (for example, \"didn't someone say something "
                "about...\") rather than stating it as a certain fact.")
@@ -102,13 +110,21 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
         'filler ("Sure!", "Great question", "As an AI", "Let me know if..."). '
         "Output ONLY raw chat message text: no JSON, no surrounding quotes, and "
         f"never prefix it with {ctx.persona.name}:.")
-    parts = [_stance_lines(ctx).lstrip("\n")]
+    parts = [_current_local_time(ctx), _stance_lines(ctx).lstrip("\n")]
     if ctx.recalled_memories:
         parts.append("recalled_memories:\n" + "\n".join(
             f"- {memory.text}" for memory in ctx.recalled_memories))
     parts.append(f"gatekeeper_intent:\nreason: {decision.reason}\n"
                  f"target_message_id: {decision.target_message_id}")
-    parts.append("recent_messages:\n" + format_transcript(ctx.recent_messages))
+    parts.append(
+        "recent_messages:\n"
+        + format_transcript(
+            ctx.recent_messages,
+            persona_name=ctx.persona.name,
+            bot_username=ctx.bot_username,
+            timezone=ctx.timezone,
+        )
+    )
     user = "\n".join(part for part in parts if part)
     visuals = filter_actor_visual_inputs(ctx, decision.target_message_id)
     if visuals:
@@ -126,7 +142,15 @@ def build_silence_messages(ctx: ChatContext, hours_quiet: float) -> list[dict[st
         'Output JSON-only: {"should_speak":bool,"urge":0-10,'
         '"opening_text":string|null,"reason":string}')
     user = (f"hours_quiet: {hours_quiet:.1f}\nrecent_messages:\n"
-            + format_transcript(ctx.recent_messages))
+            + format_transcript(
+                ctx.recent_messages,
+                persona_name=ctx.persona.name,
+                bot_username=ctx.bot_username,
+                timezone=ctx.timezone,
+            ))
+    current_time = _current_local_time(ctx)
+    if current_time:
+        user = f"{current_time}\n{user}"
     return [{"role": "system", "content": system},
             {"role": "user", "content": user}]
 
@@ -149,6 +173,9 @@ def build_reflection_messages(persona: PersonaConfig, day_messages: list[Incomin
     user = ("existing_weekly_digest:\n" + current_weekly_digest + "\nexisting_stances:\n"
             + stance_text + "\nexisting_monthly_lore:\n"
             + (current_monthly_lore or "(none)")
-            + "\nday_messages:\n" + format_transcript(day_messages))
+            + "\nday_messages:\n"
+            + format_transcript(
+                day_messages, persona_name=persona.name, for_reflection=True
+            ))
     return [{"role": "system", "content": system},
             {"role": "user", "content": user}]

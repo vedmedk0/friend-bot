@@ -15,10 +15,11 @@ logger = logging.getLogger(__name__)
 
 
 class BotEngine:
-    def __init__(self, storage: SQLiteStorage, persona_registry: PersonaRegistry, llm: LLMProvider, sink: ChatSink, clock: Clock, *, bot_user_id: int = 0, bot_username: str = "friend_dev_bot", context_limit: int = 20, policy: SocialPolicy | None = None, auto_schedule: bool = False, memory_store: MemoryStore | None = None, media_fetcher: MediaFetcher | None = None, transcriber: AudioTranscriber | None = None) -> None:
+    def __init__(self, storage: SQLiteStorage, persona_registry: PersonaRegistry, llm: LLMProvider, sink: ChatSink, clock: Clock, *, bot_user_id: int = 0, bot_username: str = "friend_dev_bot", timezone: str = "Europe/Helsinki", context_limit: int = 20, policy: SocialPolicy | None = None, auto_schedule: bool = False, memory_store: MemoryStore | None = None, media_fetcher: MediaFetcher | None = None, transcriber: AudioTranscriber | None = None) -> None:
         self.storage, self.persona_registry = storage, persona_registry
         self.llm, self.sink, self.clock = llm, sink, clock
         self.bot_user_id, self.bot_username = bot_user_id, bot_username.lstrip("@")
+        self.timezone = timezone
         self.context_limit = context_limit
         self.policy = policy or SocialPolicy()
         self.auto_schedule = auto_schedule
@@ -29,10 +30,12 @@ class BotEngine:
         self._flush_locks: dict[int, asyncio.Lock] = {}
 
     async def enqueue_message(self, msg: IncomingMessage) -> GatekeeperDecision | None:
-        if not self.storage.save_message(msg, is_from_bot=False): return None
         now = self.clock.now()
         persona = self.persona_registry.get_for_chat(msg.chat_id)
         hard = self.policy.detect_hard_trigger(msg, persona.name, self.bot_username)
+        if hard and not (msg.is_bot_mentioned or msg.is_reply_to_bot):
+            msg = msg.model_copy(update={"is_bot_mentioned": True})
+        if not self.storage.save_message(msg, is_from_bot=False): return None
         self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
         if self.policy.is_due(msg.chat_id, now):
             self._cancel_timer(msg.chat_id)
@@ -64,11 +67,13 @@ class BotEngine:
         for cid in chat_ids: results[cid] = await self.flush_chat(cid)
         return results
     async def handle_message(self, msg: IncomingMessage) -> GatekeeperDecision:
+        persona = self.persona_registry.get_for_chat(msg.chat_id)
+        hard = self.policy.detect_hard_trigger(msg, persona.name, self.bot_username)
+        if hard and not (msg.is_bot_mentioned or msg.is_reply_to_bot):
+            msg = msg.model_copy(update={"is_bot_mentioned": True})
         if not self.storage.save_message(msg, is_from_bot=False):
             return GatekeeperDecision(action="ignore", urge=0, reason="duplicate message")
         now = self.clock.now()
-        persona = self.persona_registry.get_for_chat(msg.chat_id)
-        hard = self.policy.detect_hard_trigger(msg, persona.name, self.bot_username)
         self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
         return await self.flush_chat(msg.chat_id, force=True)
     async def flush_chat(self, chat_id: int, *, force: bool = False) -> GatekeeperDecision:
@@ -116,7 +121,7 @@ class BotEngine:
             relevant = self.memory_store.get_relevant_stances(chat_id, persona.slug, recent)
         recent = await hydrate_media_transcripts(chat_id, recent, self.storage, self.media_fetcher, self.transcriber)
         visuals = await hydrate_visual_inputs(recent, self.media_fetcher)
-        ctx = ChatContext(chat_id=chat_id, persona=persona, recent_messages=recent, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, energy=self.policy.current_energy(chat_id, now), visual_inputs=visuals)
+        ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.timezone, now_ts=now, recent_messages=recent, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, energy=self.policy.current_energy(chat_id, now), visual_inputs=visuals)
         raw = await self.llm.decide_gatekeeper(ctx)
         updates = {mid: desc for mid, desc in raw.image_descriptions.items() if self.storage.update_image_summary(chat_id, mid, desc)}
         if updates:
