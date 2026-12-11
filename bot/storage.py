@@ -16,26 +16,16 @@ class SQLiteStorage:
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._init_schema()
-
     def _init_schema(self) -> None:
         self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                chat_id INTEGER NOT NULL,
-                message_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                username TEXT NOT NULL,
-                display_name TEXT NOT NULL,
-                text TEXT NOT NULL,
-                timestamp REAL NOT NULL,
-                reply_to_message_id INTEGER,
-                is_bot_mentioned INTEGER NOT NULL DEFAULT 0,
-                is_reply_to_bot INTEGER NOT NULL DEFAULT 0,
-                is_from_bot INTEGER NOT NULL DEFAULT 0,
-                UNIQUE(chat_id, message_id)
-            )
-            """
+            "CREATE TABLE IF NOT EXISTS messages("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER NOT NULL,"
+            "message_id INTEGER NOT NULL,user_id INTEGER NOT NULL,"
+            "username TEXT NOT NULL,display_name TEXT NOT NULL,text TEXT NOT NULL,"
+            "timestamp REAL NOT NULL,reply_to_message_id INTEGER,"
+            "is_bot_mentioned INTEGER NOT NULL DEFAULT 0,"
+            "is_reply_to_bot INTEGER NOT NULL DEFAULT 0,"
+            "is_from_bot INTEGER NOT NULL DEFAULT 0,UNIQUE(chat_id,message_id))"
         )
         self._conn.execute(
             """
@@ -44,7 +34,6 @@ class SQLiteStorage:
             """
         )
         self._conn.commit()
-
     def save_message(
         self, msg: IncomingMessage, *, is_from_bot: bool = False
     ) -> bool:
@@ -72,7 +61,6 @@ class SQLiteStorage:
         )
         self._conn.commit()
         return cursor.rowcount > 0
-
     def get_recent_messages(
         self, chat_id: int, limit: int = 20
     ) -> list[IncomingMessage]:
@@ -89,6 +77,31 @@ class SQLiteStorage:
         ).fetchall()
         messages = [self._map_row(row) for row in reversed(rows)]
         return messages
+    @property
+    def conn(self) -> sqlite3.Connection:
+        return self._conn
+
+    def get_messages_since(
+        self, chat_id: int, since_ts: float, limit: int = 300
+    ) -> list[IncomingMessage]:
+        rows = self._conn.execute(
+            "SELECT * FROM messages WHERE chat_id = ? AND timestamp > ? "
+            "ORDER BY timestamp ASC, id ASC LIMIT ?",
+            (chat_id, since_ts, limit),
+        ).fetchall()
+        return [self._map_row(row) for row in rows]
+
+    def get_last_message_info(
+        self, chat_id: int
+    ) -> tuple[float, bool] | None:
+        row = self._conn.execute(
+            "SELECT timestamp, is_from_bot FROM messages WHERE chat_id = ? "
+            "ORDER BY timestamp DESC, id DESC LIMIT 1",
+            (chat_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return float(row["timestamp"]), bool(row["is_from_bot"])
 
     def _map_row(self, row: sqlite3.Row) -> IncomingMessage:
         return IncomingMessage(
@@ -113,7 +126,6 @@ class SQLiteStorage:
             (chat_id, message_id),
         ).fetchone()
         return row is not None
-
     def count_messages(self, chat_id: int) -> int:
         row = self._conn.execute(
             "SELECT COUNT(*) AS count FROM messages WHERE chat_id = ?",

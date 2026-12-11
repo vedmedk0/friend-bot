@@ -8,19 +8,21 @@ from bot.contracts import (
     IncomingMessage,
     LLMProvider,
 )
+from bot.memory_store import MemoryStore
 from bot.persona import PersonaRegistry
 from bot.policy import SocialPolicy
 from bot.storage import SQLiteStorage
 
 
 class BotEngine:
-    def __init__(self, storage: SQLiteStorage, persona_registry: PersonaRegistry, llm: LLMProvider, sink: ChatSink, clock: Clock, *, bot_user_id: int = 0, bot_username: str = "friend_dev_bot", context_limit: int = 20, policy: SocialPolicy | None = None, auto_schedule: bool = False) -> None:
+    def __init__(self, storage: SQLiteStorage, persona_registry: PersonaRegistry, llm: LLMProvider, sink: ChatSink, clock: Clock, *, bot_user_id: int = 0, bot_username: str = "friend_dev_bot", context_limit: int = 20, policy: SocialPolicy | None = None, auto_schedule: bool = False, memory_store: MemoryStore | None = None) -> None:
         self.storage, self.persona_registry = storage, persona_registry
         self.llm, self.sink, self.clock = llm, sink, clock
         self.bot_user_id, self.bot_username = bot_user_id, bot_username.lstrip("@")
         self.context_limit = context_limit
         self.policy = policy or SocialPolicy()
         self.auto_schedule = auto_schedule
+        self.memory_store = memory_store
         self._timers: dict[int, asyncio.Task[None]] = {}
         self._bot_sequences: dict[int, int] = {}
     async def enqueue_message(self, msg: IncomingMessage) -> GatekeeperDecision | None:
@@ -71,7 +73,14 @@ class BotEngine:
                 self.policy.clear_batch(chat_id)
                 return GatekeeperDecision(action="ignore", urge=0, reason=reason)
         self.policy.clear_batch(chat_id)
-        ctx = ChatContext(chat_id=chat_id, persona=self.persona_registry.current, recent_messages=self.storage.get_recent_messages(chat_id, self.context_limit), energy=self.policy.current_energy(chat_id, now))
+        persona = self.persona_registry.current
+        recent = self.storage.get_recent_messages(chat_id, self.context_limit)
+        weekly_digest, monthly_lore, relevant = "", "", []
+        if self.memory_store is not None:
+            self.memory_store.seed_initial_stances(chat_id, persona, now)
+            weekly_digest, monthly_lore, _ = self.memory_store.get_digests(chat_id)
+            relevant = self.memory_store.get_relevant_stances(chat_id, persona.slug, recent)
+        ctx = ChatContext(chat_id=chat_id, persona=persona, recent_messages=recent, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, energy=self.policy.current_energy(chat_id, now))
         raw = await self.llm.decide_gatekeeper(ctx)
         decision = self.policy.apply_energy_gate(chat_id, raw, self.clock.now(), hard_trigger=hard)
         target = decision.target_message_id if decision.target_message_id is not None else fallback
@@ -81,6 +90,14 @@ class BotEngine:
         if decision.action == "react" and decision.emoji:
             await self.sink.send_reaction(chat_id, target if target is not None else 0, decision.emoji)
         elif decision.action == "reply":
+            if self.memory_store is not None:
+                query = decision.memory_query or (
+                    ctx.recent_messages[-1].text if ctx.recent_messages else ""
+                )
+                recalled = self.memory_store.recall_memories(
+                    chat_id, query, now=self.clock.now(), limit=4
+                )
+                ctx = ctx.model_copy(update={"recalled_memories": recalled})
             await self.sink.send_typing(chat_id)
             text = (await self.llm.generate_reply(ctx, decision)).strip()
             if text:

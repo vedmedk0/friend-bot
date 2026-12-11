@@ -72,6 +72,9 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, str]]:
 def build_actor_messages(ctx: ChatContext,
                          decision: GatekeeperDecision) -> list[dict[str, str]]:
     system = _base_persona_prefix(ctx.persona, ctx.monthly_lore, ctx.weekly_digest)
+    system += ("\nIf a recalled memory starts with [fuzzy], treat it as a hazy "
+               "half-forgotten memory (for example, \"didn't someone say something "
+               "about...\") rather than stating it as a certain fact.")
     system += ("\nYou are a real human friend texting in Telegram, NEVER a helpful "
         f"AI assistant. Keep it to at most {ctx.persona.max_sentences} short sentences. "
         "NEVER use bullet lists, numbered lists, markdown headers, or assistant "

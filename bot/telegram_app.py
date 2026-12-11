@@ -8,26 +8,24 @@ from bot.clock import SystemClock
 from bot.config import AppConfig, ConfigError, load_config
 from bot.contracts import LLMProvider
 from bot.engine import BotEngine
+from bot.jobs import BotJobs, JobsConfig
 from bot.llm_dummy import DummyLLMProvider, FixtureLLMProvider
 from bot.llm_openrouter import OpenRouterLLMProvider
+from bot.memory_store import MemoryStore
 from bot.persona import PersonaError, PersonaRegistry
 from bot.storage import SQLiteStorage
 from bot.telegram_io import TelegramSink, map_telegram_message, parse_bot_command
 
 logger = logging.getLogger(__name__)
-
-
 class TelegramApp:
     def __init__(self, config: AppConfig, engine: BotEngine, personas: PersonaRegistry, bot_id: int, bot_username: str) -> None:
         self.config, self.engine, self.personas = config, engine, personas
         self.bot_id, self.bot_username = bot_id, bot_username
-
+        self.seen_chat_ids: set[int] = set(config.allowed_chat_ids)
     def _is_admin(self, user_id: int) -> bool:
         return not self.config.admin_user_ids or user_id in self.config.admin_user_ids
-
     def _is_chat_allowed(self, chat_id: int) -> bool:
         return not self.config.allowed_chat_ids or chat_id in self.config.allowed_chat_ids
-
     async def handle_tg_message(self, tg_msg: Any) -> str | None:
         user = getattr(tg_msg, "from_user", None)
         if user is None or getattr(user, "is_bot", False):
@@ -44,6 +42,7 @@ class TelegramApp:
         if not self._is_chat_allowed(chat_id):
             logger.warning("Ignoring unauthorized chat_id=%s user_id=%s", chat_id, user_id)
             return "unauthorized_chat"
+        self.seen_chat_ids.add(chat_id)
         if cmd is not None:
             name, arg = cmd
             if name == "__other_bot__":
@@ -85,8 +84,6 @@ class TelegramApp:
             return None
         await self.engine.enqueue_message(incoming)
         return "enqueued"
-
-
 def build_dispatcher(app: TelegramApp) -> Dispatcher:
     dp = Dispatcher()
     router = Router()
@@ -112,8 +109,6 @@ def create_llm_provider(config: AppConfig) -> LLMProvider:
             actor_model=config.openrouter_actor_model,
         )
     raise NotImplementedError("Unknown LLM mode")
-
-
 async def run_polling(config: AppConfig | None = None) -> None:
     logging.basicConfig(level=logging.INFO)
     cfg = config or load_config()
@@ -124,17 +119,20 @@ async def run_polling(config: AppConfig | None = None) -> None:
     llm = create_llm_provider(cfg)
     bot = Bot(token=cfg.tg_bot_token)
     engine: BotEngine | None = None
+    jobs: BotJobs | None = None
     try:
         me = await bot.get_me()
         bot_username = me.username or cfg.bot_username
-        engine = BotEngine(
-            storage, personas, llm, TelegramSink(bot), SystemClock(),
-            bot_user_id=me.id, bot_username=bot_username, auto_schedule=True,
-        )
+        memory_store = MemoryStore(storage.conn)
+        engine = BotEngine(storage, personas, llm, TelegramSink(bot), SystemClock(), bot_user_id=me.id, bot_username=bot_username, auto_schedule=True, memory_store=memory_store)
         app = TelegramApp(cfg, engine, personas, me.id, bot_username)
+        jobs = BotJobs(storage=storage, memory_store=memory_store, persona_registry=personas, llm=llm, sink=engine.sink, clock=engine.clock, policy=engine.policy, config=JobsConfig(timezone=cfg.timezone), bot_user_id=me.id, bot_username=bot_username)
+        jobs.start_background(app.seen_chat_ids)
         dp = build_dispatcher(app)
         await dp.start_polling(bot, drop_pending_updates=True)
     finally:
+        if jobs is not None:
+            await jobs.aclose()
         if engine is not None:
             await engine.aclose()
         aclose_llm = getattr(llm, "aclose", None)
