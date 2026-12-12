@@ -14,6 +14,7 @@ from bot.rpg_contracts import (
     classify_d20,
 )
 from bot.rpg_llm import RpgLLMError
+from bot.rpg_messages import send_rpg_reaction, send_rpg_text
 from bot.rpg_storage import RpgStorage, format_rpg_lore, format_rpg_status, format_turn_footer
 
 
@@ -29,7 +30,6 @@ class PendingAction:
     message_id: int
     action_text: str
     queued_at: float
-
 class RpgEngine:
     def __init__(self, rpg_storage: RpgStorage, llm: RpgLLMProvider, sink: ChatSink,
                  clock: Clock, *, admin_user_ids: frozenset[int] = frozenset(),
@@ -44,8 +44,7 @@ class RpgEngine:
         self.window_due_at: float | None = None
 
     def _cancel_timer(self, chat_id: int) -> None:
-        task = self._timers.pop(chat_id, None)
-        if task is not None and task is not asyncio.current_task():
+        if (task := self._timers.pop(chat_id, None)) is not None and task is not asyncio.current_task():
             task.cancel()
     async def _timer_loop(self, chat_id: int) -> None:
         try:
@@ -77,7 +76,7 @@ class RpgEngine:
             if self.on_campaign_started:
                 self.on_campaign_started(chat_id, result.state.setting_title, now)
             text = f"{result.narration.strip()}\n\n{format_turn_footer(result.state)}"
-            await self.sink.send_text(chat_id, text)
+            await send_rpg_text(self.sink, chat_id, text)
             return text
     async def enter_game(self, chat_id: int, user_id: int, display_name: str, raw_description: str) -> str:
         record = self.rpg_storage.get_session(chat_id)
@@ -85,6 +84,7 @@ class RpgEngine:
             return "No active RPG. Start one with /rpg_start [world]"
         state = record.state
         if not raw_description.strip():
+            await send_rpg_text(self.sink, chat_id, "Usage: /rpg_enter <character description>")
             return "Usage: /rpg_enter <character description>"
         if user_id in state.players:
             return f"You are already alive as {self._sheet(state.players[user_id])}"
@@ -99,7 +99,7 @@ class RpgEngine:
             state.players[user_id] = result.sheet
             self.rpg_storage.save_session(chat_id, state, now=self.clock.now())
             text = f"{result.narration.strip()}\n\n{self._sheet(result.sheet)}"
-            await self.sink.send_text(chat_id, text)
+            await send_rpg_text(self.sink, chat_id, text)
             return text
 
     async def submit_action(self, chat_id: int, message_id: int, user_id: int, action_text: str) -> bool:
@@ -120,7 +120,7 @@ class RpgEngine:
         action = PendingAction(user_id, message_id, action_text.strip(), self.clock.now())
         self.pending_actions[user_id] = action
         if message_id > 0:
-            await self.sink.send_reaction(chat_id, message_id, "🎲")
+            await send_rpg_reaction(self.sink, chat_id, message_id)
         if len(state.players) >= 2 and set(state.players).issubset(self.pending_actions):
             self._cancel_timer(chat_id)
             await self.flush_turn(chat_id)
@@ -158,8 +158,8 @@ class RpgEngine:
                 result = await self.llm.resolve_turn(state, rolls)
             except RpgLLMError:
                 self.window_due_at = None
-                await self.sink.send_text(chat_id, "🎲 The DM spilled coffee (LLM error) — your actions are "
-                                          "still queued; send /act or /rpg_flush to retry")
+                await send_rpg_text(self.sink, chat_id, "🎲 The DM spilled coffee (LLM error) — "
+                                    "your actions are still queued; send /act or /rpg_flush to retry")
                 return None
             for action in snapshot:
                 if self.pending_actions.get(action.user_id) is action:
@@ -172,7 +172,7 @@ class RpgEngine:
             delay = min(self.config.typing_delay_max_seconds, max(0.1, len(narration) * 0.01))
             await self.clock.sleep(delay)
             text = f"{narration}\n\n{format_turn_footer(new_state)}"
-            await self.sink.send_text(chat_id, text)
+            await send_rpg_text(self.sink, chat_id, text)
             return text
 
     def get_status_message(self, chat_id: int) -> str:

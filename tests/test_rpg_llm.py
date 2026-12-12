@@ -1,9 +1,10 @@
 import json
+import sqlite3
 
 import httpx
 import pytest
 
-from bot.rpg_contracts import ActionRoll, RpgWorldState
+from bot.rpg_contracts import ActionRoll, PlayerSheet, RpgWorldState, apply_state_patch
 from bot.rpg_llm import (
     DummyRpgLLMProvider,
     OpenRouterRpgLLMProvider,
@@ -14,6 +15,7 @@ from bot.rpg_prompts import (
     build_rpg_start_messages,
     build_rpg_turn_messages,
 )
+from bot.rpg_storage import RpgStorage
 
 
 def make_state() -> RpgWorldState:
@@ -121,7 +123,8 @@ async def test_openrouter_start_and_turn_json_parsing() -> None:
             '"setting_rules":"Tech is old. Magic is expensive.",'
             '"chapter_goal":"Cross the ice.","doom_consequence":"Ice wins.",'
             '"default_location_id":"pier","locations":{"pier":{"id":"pier","name":"Pier",'
-            '"vibe":"cold","tags":[],"exits":[]}},"entities":{}}'
+            '"vibe":"cold","tags":[],"exits":[]}},"entities":{"stray":{"id":"stray",'
+            '"name":"Stray","location_id":"unknown","state":"lost","tags":[]}}}'
             if calls == 1
             else '{"narration":"The fence loses.","patch":{"doom_delta":-1,'
                  '"goal_outcome":"ongoing","beat_summary":"A clean move"}}'
@@ -137,7 +140,65 @@ async def test_openrouter_start_and_turn_json_parsing() -> None:
     turned = await provider.resolve_turn(world.state, [action])
     await provider.aclose()
     assert world.state.setting_title == "Night Ferry"
+    assert world.state.entities["stray"].location_id == "pier"
     assert turned.patch.doom_delta == -1
+
+
+@pytest.mark.asyncio
+async def test_malformed_turn_data_is_normalized_before_storage() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        content = json.dumps({
+            "narration": "",
+            "patch": {
+                "doom_delta": 99,
+                "player_updates": [{
+                    "user_id": "12345",
+                    "location_id": "unknown",
+                    "add_tags": ["alert", "alert"],
+                    "add_items": ["key", "key"],
+                }],
+                "upsert_entities": [{
+                    "id": "stray",
+                    "name": "Stray",
+                    "location_id": "unknown",
+                    "state": "lost",
+                    "tags": ["odd", "odd"],
+                }],
+            },
+        })
+        return response({"choices": [{"message": {"content": content}}]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenRouterRpgLLMProvider(api_key="test", http_client=client)
+    state = make_state()
+    state.doom_clock = 1
+    state.players[12345] = PlayerSheet(
+        user_id=12345,
+        display_name="A",
+        char_name="Mara",
+        concept="A courier",
+        location_id="dock",
+        status_tags=["steady"],
+        inventory=["map"],
+    )
+    try:
+        result = await provider.resolve_turn(state, [])
+    finally:
+        await provider.aclose()
+
+    next_state = apply_state_patch(state, result.patch)
+    storage = RpgStorage(sqlite3.connect(":memory:"))
+    storage.save_session(-1, next_state, now=1)
+    saved = storage.get_session(-1)
+    assert saved is not None
+    player = saved.state.players[12345]
+    assert player.location_id == "dock"
+    assert player.status_tags == ["steady", "alert"]
+    assert player.inventory == ["map", "key"]
+    assert saved.state.entities["stray"].location_id == "dock"
+    assert saved.state.entities["stray"].tags == ["odd"]
+    assert saved.state.doom_clock == 3
+    assert result.narration == "Nothing heroic survives."
 
 
 @pytest.mark.asyncio

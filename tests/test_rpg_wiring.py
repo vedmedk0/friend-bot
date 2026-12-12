@@ -18,7 +18,7 @@ from bot.telegram_app import (
     _save_rpg_campaign_marker,
     create_rpg_llm_provider,
 )
-from bot.telegram_io import TelegramSink
+from bot.telegram_io import TelegramSink, parse_bot_command
 
 
 class FakeTelegramBot:
@@ -152,6 +152,9 @@ def test_rejects_invalid_rpg_time_config(name: str, value: str) -> None:
 async def test_rpg_commands_are_handled_without_bot_engine_enqueue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert parse_bot_command("/rpg_start@friend_dev_bot", "friend_dev_bot") == (
+        "rpg_start", ""
+    )
     chat_id = -100123
     config = AppConfig(allowed_chat_ids=frozenset({chat_id}))
     storage = SQLiteStorage(tmp_path / "rpg-wiring.db")
@@ -176,36 +179,56 @@ async def test_rpg_commands_are_handled_without_bot_engine_enqueue(
 
     try:
         assert await app.handle_tg_message(
-            tg_message(chat_id, 1, 10, "/rpg_start@friend_dev_bot flooded station")
+            tg_message(chat_id, 1, 10, "/rpg_start@friend_dev_bot flooded\nstation")
         ) == "rpg_start"
+        assert RpgStorage(storage.conn).get_session(chat_id).state.setting_title == (
+            "Incident: flooded\nstation"
+        )
         marker = storage.get_message_by_id(chat_id, -1)
         assert marker is not None
         assert marker.text.startswith("[RPG] Campaign started:")
         assert marker.is_external_bot is True and marker.is_from_bot is False
 
         assert await app.handle_tg_message(
-            tg_message(chat_id, 2, 10, "/rpg_enter@friend_dev_bot cautious courier")
+            tg_message(chat_id, 2, 10, "/rpg_enter@friend_dev_bot")
         ) == "rpg_enter"
+        assert "Usage: /rpg_enter" in bot.messages[-1]["text"]
+        assert await app.handle_tg_message(
+            tg_message(chat_id, 3, 10, "/rpg_enter@friend_dev_bot cautious\ncourier")
+        ) == "rpg_enter"
+        assert RpgStorage(storage.conn).get_session(chat_id).state.players[10].concept == (
+            "cautious\ncourier"
+        )
         calls_before_observers = rpg_llm.calls
         assert await app.handle_tg_message(
-            tg_message(chat_id, 3, 10, "/rpg_status@friend_dev_bot")
+            tg_message(chat_id, 4, 10, "/rpg_status@friend_dev_bot")
         ) == "rpg_status"
         assert await app.handle_tg_message(
-            tg_message(chat_id, 4, 10, "/rpg@friend_dev_bot")
+            tg_message(chat_id, 5, 10, "/rpg@friend_dev_bot")
         ) == "rpg"
         assert await app.handle_tg_message(
-            tg_message(chat_id, 5, 10, "/rpg_lore@friend_dev_bot")
+            tg_message(chat_id, 6, 10, "/rpg_lore@friend_dev_bot")
         ) == "rpg_lore"
         assert rpg_llm.calls == calls_before_observers
 
         assert await app.handle_tg_message(
-            tg_message(chat_id, 6, 10, "/act@friend_dev_bot inspect the platform")
+            tg_message(chat_id, 7, 10, "/act@friend_dev_bot")
         ) == "act"
+        assert "Usage: /act" in bot.messages[-1]["text"]
         assert await app.handle_tg_message(
-            tg_message(chat_id, 7, 10, "/rpg_action wait for the train")
+            tg_message(chat_id, 8, 10, "/act@friend_dev_bot I kick the door")
+        ) == "act"
+        assert rpg_engine.pending_actions[10].action_text == "I kick the door"
+        assert await app.handle_tg_message(
+            tg_message(chat_id, 9, 10, "/rpg_action wait for the train")
         ) == "rpg_action"
         assert enqueue.await_count == 0
-        assert all(message["reply_to_message_id"] in {3, 4, 5} for message in bot.messages[2:])
+        replied_to = [
+            message["reply_to_message_id"]
+            for message in bot.messages
+            if message["reply_to_message_id"] is not None
+        ]
+        assert replied_to == [4, 5, 6]
     finally:
         await rpg_engine.aclose()
         await engine.aclose()

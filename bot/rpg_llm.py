@@ -147,9 +147,9 @@ def _normalize_start_state(data: dict[str, Any]) -> dict[str, Any]:
     )
     for key, entity in items:
         if isinstance(entity, dict):
-            eid = str(entity.get("id") or key)
+            eid, location_id = str(entity.get("id") or key), _text(entity.get("location_id"), default_id)
             entities[eid] = {"id":eid,"name":_text(entity.get("name"),eid),
-                "location_id":_text(entity.get("location_id"),default_id),
+                "location_id": location_id if location_id in locations else default_id,
                 "state":_text(entity.get("state"),"waiting"),"tags":_strings(entity.get("tags"),4)}
     state.update({"locations": locations, "entities": entities,
                   "default_location_id": default_id,

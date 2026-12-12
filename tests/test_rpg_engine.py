@@ -14,6 +14,7 @@ from bot.rpg_contracts import (
 )
 from bot.rpg_engine import RpgEngine, RpgEngineConfig
 from bot.rpg_llm import RpgLLMError
+from bot.rpg_messages import split_telegram_text
 from bot.rpg_storage import RpgStorage
 
 
@@ -22,6 +23,7 @@ class FakeSink:
         self.texts: list[tuple[int, str]] = []
         self.reactions: list[tuple[int, int, str]] = []
         self.typing: list[int] = []
+        self.reaction_error: Exception | None = None
 
     async def send_typing(self, chat_id: int) -> None:
         self.typing.append(chat_id)
@@ -32,6 +34,8 @@ class FakeSink:
 
     async def send_reaction(self, chat_id: int, message_id: int, emoji: str) -> None:
         self.reactions.append((chat_id, message_id, emoji))
+        if self.reaction_error is not None:
+            raise self.reaction_error
 
 
 class ScriptedProvider:
@@ -196,4 +200,74 @@ async def test_llm_error_preserves_actions_and_observers_are_zero_llm() -> None:
     assert h.engine.pending_actions[1].action_text == "open the exhibit"
     assert h.engine.window_due_at is None
     assert "still queued" in h.sink.texts[-1][1]
+    await h.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_reaction_failure_does_not_drop_action(caplog: pytest.LogCaptureFixture) -> None:
+    h = make_engine()
+    await h.engine.start_game(-16, 1, "museum")
+    await h.engine.enter_game(-16, 1, "A", "curator")
+    h.sink.reaction_error = RuntimeError("reactions are restricted")
+
+    assert await h.engine.submit_action(-16, 601, 1, "open the exhibit")
+
+    assert h.engine.pending_actions[1].action_text == "open the exhibit"
+    assert "Failed to react to RPG action" in caplog.text
+    await h.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_rpg_messages_respect_telegram_limit() -> None:
+    emoji_chunks = split_telegram_text("🎲" * 4097)
+    assert "".join(emoji_chunks) == "🎲" * 4097
+    assert all(len(chunk.encode("utf-16-le")) // 2 <= 4096 for chunk in emoji_chunks)
+
+    h = make_engine()
+    original_generate = h.provider.generate_world
+
+    async def long_world(setting_hint):
+        result = await original_generate(setting_hint)
+        return result.model_copy(update={"narration": "s" * 9000})
+
+    h.provider.generate_world = long_world
+    await h.engine.start_game(-17, 1, "station")
+    start_chunks = [text for chat_id, text in h.sink.texts if chat_id == -17]
+    assert all(len(chunk) <= 4096 for chunk in start_chunks)
+    assert "".join(start_chunks).startswith("s" * 9000)
+
+    original_spawn = h.provider.spawn_character
+
+    async def long_spawn(state, user_id, display_name, raw_description, target_location_id):
+        result = await original_spawn(
+            state, user_id, display_name, raw_description, target_location_id
+        )
+        return result.model_copy(update={"narration": "e" * 9000})
+
+    h.provider.spawn_character = long_spawn
+    await h.engine.enter_game(-17, 1, "A", "courier")
+    enter_chunks = [text for chat_id, text in h.sink.texts if chat_id == -17][len(start_chunks):]
+    assert enter_chunks
+    assert all(len(chunk) <= 4096 for chunk in enter_chunks)
+    assert "".join(enter_chunks).startswith("e" * 9000)
+
+    async def long_turn(state, actions):
+        return RpgTurnResult(narration="t" * 9000, patch=RpgStatePatch())
+
+    h.provider.resolve_turn = long_turn
+    await h.engine.submit_action(-17, 701, 1, "check the platform")
+    await h.engine.flush_turn(-17)
+    turn_chunks = [text for chat_id, text in h.sink.texts if chat_id == -17][
+        len(start_chunks) + len(enter_chunks):
+    ]
+    assert turn_chunks
+    assert all(len(chunk) <= 4096 for chunk in turn_chunks)
+    assert "".join(turn_chunks).startswith("t" * 9000)
+
+    state = h.storage.get_session(-17).state
+    state.setting_title = "x" * 5000
+    state.setting_rules = "y" * 5000
+    h.storage.save_session(-17, state, now=h.clock.now())
+    assert len(h.engine.get_status_message(-17)) <= 4096
+    assert len(h.engine.get_lore_message(-17)) <= 4096
     await h.engine.aclose()
