@@ -104,6 +104,8 @@ def _limit(text: str) -> str:
     if len(text) <= 3500:
         return text
     return text[:3497].rstrip() + "..."
+def _player_identity(display_name: str, username: str) -> str:
+    return f"@{username}" if username else display_name
 def format_rpg_status(
     state: RpgWorldState,
     *,
@@ -134,7 +136,8 @@ def format_rpg_status(
             bag = ", ".join(player.inventory) if player.inventory else "empty"
             queued = " [queued]" if player.user_id in pending else ""
             lines.append(
-                f"  🧍 {player.char_name} (@{player.display_name}) "
+                f"  🧍 {player.char_name} "
+                f"({_player_identity(player.display_name, player.username)}) "
                 f"[{', '.join(details)}] | Bag: {bag}{queued}"
             )
         entities = [e for e in state.entities.values() if e.location_id == location.id]
@@ -178,7 +181,8 @@ def format_rpg_lore(state: RpgWorldState) -> str:
     if state.graveyard:
         lines.extend(
             (
-                f"{dead.char_name} (@{dead.display_name}) — "
+                f"{dead.char_name} "
+                f"({_player_identity(dead.display_name, dead.username)}) — "
                 f"Ch.{dead.chapter_died}: {dead.epitaph}"
             )
             for dead in state.graveyard

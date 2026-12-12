@@ -78,7 +78,8 @@ class TelegramApp:
                     display_name = " ".join(part for part in (first, last) if part)
                     display_name = display_name or getattr(user, "username", None) or str(user_id)
                     await self.rpg_engine.enter_game(
-                        chat_id, user_id, display_name, arg
+                        chat_id, user_id, display_name, arg,
+                        username=getattr(user, "username", None) or "",
                     )
                 elif name in {"rpg_action", "act"}:
                     await self.rpg_engine.submit_action(

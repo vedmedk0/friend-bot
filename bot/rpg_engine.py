@@ -55,7 +55,8 @@ class RpgEngine:
                 self._timers.pop(chat_id, None)
 
     def _sheet(self, sheet: object) -> str:
-        return f"{sheet.char_name} (@{sheet.display_name}) — {sheet.condition} | {sheet.concept} | {sheet.location_id}"
+        identity = f"@{sheet.username}" if sheet.username else sheet.display_name
+        return f"{sheet.char_name} ({identity}) — {sheet.condition} | {sheet.concept} | {sheet.location_id}"
 
     async def start_game(self, chat_id: int, user_id: int, setting_hint: str) -> str:
         now = self.clock.now()
@@ -78,7 +79,10 @@ class RpgEngine:
             text = f"{result.narration.strip()}\n\n{format_turn_footer(result.state)}"
             await send_rpg_text(self.sink, chat_id, text)
             return text
-    async def enter_game(self, chat_id: int, user_id: int, display_name: str, raw_description: str) -> str:
+    async def enter_game(
+        self, chat_id: int, user_id: int, display_name: str, raw_description: str,
+        *, username: str = "",
+    ) -> str:
         record = self.rpg_storage.get_session(chat_id)
         if record is None or not record.is_active:
             return "No active RPG. Start one with /rpg_start [world]"
@@ -96,9 +100,10 @@ class RpgEngine:
             state = record.state
             target = choose_spawn_location(state)
             result = await self.llm.spawn_character(state, user_id, display_name, raw_description, target)
-            state.players[user_id] = result.sheet
+            sheet = result.sheet.model_copy(update={"username": username.lstrip("@")})
+            state.players[user_id] = sheet
             self.rpg_storage.save_session(chat_id, state, now=self.clock.now())
-            text = f"{result.narration.strip()}\n\n{self._sheet(result.sheet)}"
+            text = f"{result.narration.strip()}\n\n{self._sheet(sheet)}"
             await send_rpg_text(self.sink, chat_id, text)
             return text
 

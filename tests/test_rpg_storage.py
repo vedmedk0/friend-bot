@@ -136,6 +136,7 @@ def test_populated_status_multi_location_timer_and_lore() -> None:
                 char_name="Mara",
                 concept="A tide reader",
                 location_id="dock",
+                username="alice_123",
                 condition="battered",
                 status_tags=["soaked"],
                 inventory=["map", "knife"],
@@ -167,6 +168,7 @@ def test_populated_status_multi_location_timer_and_lore() -> None:
                 char_name="Cinder",
                 chapter_died=1,
                 epitaph="Lost to the undertow",
+                username="nia_123",
             )
         ],
     )
@@ -178,8 +180,8 @@ def test_populated_status_multi_location_timer_and_lore() -> None:
     )
     assert "Black Dock [tide]" in status
     assert "Hollow Market (market)" in status
-    assert "Mara (@Alice) [battered, soaked] | Bag: map, knife [queued]" in status
-    assert "Jax (@Bob) [fine] | Bag: empty" in status
+    assert "Mara (@alice_123) [battered, soaked] | Bag: map, knife [queued]" in status
+    assert "Jax (Bob) [fine] | Bag: empty" in status
     assert "The Tide Seer [oracle] — watching" in status
     assert "Pending actions: 1 • Resolving in 13s" in status
     assert len(status) < 3500
@@ -189,5 +191,5 @@ def test_populated_status_multi_location_timer_and_lore() -> None:
     assert "Magic costs memory" in lore
     assert "1. The lighthouse is dark" in lore
     assert "• Mara reached the pier" in lore
-    assert "Cinder (@Nia) — Ch.1: Lost to the undertow" in lore
+    assert "Cinder (@nia_123) — Ch.1: Lost to the undertow" in lore
     assert len(lore) < 3500

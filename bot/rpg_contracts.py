@@ -11,6 +11,7 @@ class PlayerSheet(BaseModel):
     char_name: str
     concept: str = Field(max_length=120)
     location_id: str
+    username: str = ""
     condition: Condition = "fine"
     status_tags: list[str] = Field(default_factory=list)
     inventory: list[str] = Field(default_factory=list)
@@ -24,6 +25,7 @@ class DeadCharacter(BaseModel):
     char_name: str
     chapter_died: int
     epitaph: str
+    username: str = ""
 class LocationNode(BaseModel):
     id: str
     name: str
@@ -172,7 +174,8 @@ def apply_state_patch(state: RpgWorldState, patch: RpgStatePatch) -> RpgWorldSta
         player = result.players.pop(death.user_id, None)
         if player is None: continue
         dead = DeadCharacter(user_id=player.user_id, display_name=player.display_name, char_name=player.char_name,
-                             chapter_died=result.chapter, epitaph=death.epitaph)
+                             chapter_died=result.chapter, epitaph=death.epitaph,
+                             username=player.username)
         result.graveyard = (result.graveyard + [dead])[-15:]
         if player.inventory:
             corpse_id = f"corpse_{player.user_id}"

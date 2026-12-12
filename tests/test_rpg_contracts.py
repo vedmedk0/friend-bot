@@ -114,10 +114,12 @@ def test_player_updates_move_deduplicate_and_bound() -> None:
 def test_permadeath_creates_loot_corpse_and_updates_graveyard() -> None:
     state = make_state(locations={"dock": make_location("dock")}, players={1: make_player(1)})
     state.players[1].inventory = ["coin", "knife"]
+    state.players[1].username = "user_123"
     patch = RpgStatePatch(killed_players=[{"user_id": 1, "epitaph": "Gone below"}])
     result = apply_state_patch(state, patch)
     assert 1 not in result.players
     assert len(result.graveyard) == 1
+    assert result.graveyard[0].username == "user_123"
     corpse = result.entities["corpse_1"]
     assert "coin" in corpse.state and "knife" in corpse.state
     assert "corpse" in corpse.tags

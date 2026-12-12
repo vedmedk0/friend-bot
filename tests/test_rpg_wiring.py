@@ -203,6 +203,7 @@ async def test_rpg_commands_are_handled_without_bot_engine_enqueue(
         assert await app.handle_tg_message(
             tg_message(chat_id, 4, 10, "/rpg_status@friend_dev_bot")
         ) == "rpg_status"
+        assert "Alex (@alex)" in bot.messages[-1]["text"]
         assert await app.handle_tg_message(
             tg_message(chat_id, 5, 10, "/rpg@friend_dev_bot")
         ) == "rpg"
