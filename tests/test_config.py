@@ -9,7 +9,11 @@ def test_default_dummy_config() -> None:
     assert config.allowed_chat_ids == frozenset()
     assert config.openrouter_gatekeeper_reasoning == "low"
     assert config.openrouter_actor_reasoning == "medium"
+    assert config.openrouter_rpg_reasoning == "medium"
+    assert config.openrouter_rpg_model == config.openrouter_actor_model
     assert config.openrouter_jobs_reasoning == "medium"
+    assert config.rpg_action_window_seconds == 60.0
+    assert config.rpg_idle_reset_hours == 12.0
     assert config.allow_other_bots is False
     assert config.max_bot_replies_without_human == 1
 

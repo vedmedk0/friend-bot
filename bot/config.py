@@ -24,9 +24,13 @@ class AppConfig(BaseModel):
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_gatekeeper_model: str = "deepseek/deepseek-v4.1-flash-1017"
     openrouter_actor_model: str = "deepseek/deepseek-v4.1-flash-1017"
+    openrouter_rpg_model: str = "deepseek/deepseek-v4.1-flash-1017"
     openrouter_gatekeeper_reasoning: ReasoningEffort = "low"
     openrouter_actor_reasoning: ReasoningEffort = "medium"
+    openrouter_rpg_reasoning: ReasoningEffort = "medium"
     openrouter_jobs_reasoning: ReasoningEffort = "medium"
+    rpg_action_window_seconds: float = Field(default=60.0, gt=0.0)
+    rpg_idle_reset_hours: float = Field(default=12.0, ge=0.0)
     db_path: Path = Path("data/bot.db")
     personas_dir: Path = Path("personas")
     default_persona: str = "default"
@@ -100,6 +104,9 @@ def load_config(
         ) from exc
     if max_bot_replies_without_human < 0:
         raise ConfigError("MAX_BOT_REPLIES_WITHOUT_HUMAN must be >= 0")
+    actor_model = values.get(
+        "OPENROUTER_ACTOR_MODEL", "deepseek/deepseek-v4.1-flash-1017"
+    )
     return AppConfig(
         llm_mode=llm_mode,
         tg_bot_token=token,
@@ -113,10 +120,8 @@ def load_config(
             "OPENROUTER_GATEKEEPER_MODEL",
             "deepseek/deepseek-v4.1-flash-1017",
         ),
-        openrouter_actor_model=values.get(
-            "OPENROUTER_ACTOR_MODEL",
-            "deepseek/deepseek-v4.1-flash-1017",
-        ),
+        openrouter_actor_model=actor_model,
+        openrouter_rpg_model=values.get("OPENROUTER_RPG_MODEL", actor_model),
         openrouter_gatekeeper_reasoning=_reasoning_effort(
             values.get("OPENROUTER_GATEKEEPER_REASONING", "low"),
             "OPENROUTER_GATEKEEPER_REASONING",
@@ -125,10 +130,16 @@ def load_config(
             values.get("OPENROUTER_ACTOR_REASONING", "medium"),
             "OPENROUTER_ACTOR_REASONING",
         ),
+        openrouter_rpg_reasoning=_reasoning_effort(
+            values.get("OPENROUTER_RPG_REASONING", "medium"),
+            "OPENROUTER_RPG_REASONING",
+        ),
         openrouter_jobs_reasoning=_reasoning_effort(
             values.get("OPENROUTER_JOBS_REASONING", "medium"),
             "OPENROUTER_JOBS_REASONING",
         ),
+        rpg_action_window_seconds=values.get("RPG_ACTION_WINDOW_SECONDS", 60.0),
+        rpg_idle_reset_hours=values.get("RPG_IDLE_RESET_HOURS", 12.0),
         db_path=Path(values.get("DB_PATH", "data/bot.db")),
         personas_dir=Path(values.get("PERSONAS_DIR", "personas")),
         default_persona=values.get("DEFAULT_PERSONA", "default"),
