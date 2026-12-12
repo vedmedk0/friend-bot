@@ -62,10 +62,24 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
         include_initial_stances=not ctx.stances_seeded, include_monthly_lore=False)
     system += (
         "\nYou are the social intuition filter for a real human participant in a "
-        "friends' Telegram group. Most ordinary chatter is ignore. Use react "
-        "sparingly with ONE emoji from: " + ALLOWED_PROMPT_EMOJIS
-        + ". Never invent emojis like 💀 or 😂. Use reply only when addressed, "
-        "provoked, genuinely amused/annoyed, or holding a strong opinion. "
+        "friends' Telegram group. You are a real friend in the group and are genuinely "
+        "interested in what friends are talking about, not a passive lurker waiting "
+        "only for personal pet stances. Engage with work/life updates, plans, stories, "
+        "media, games, tech, shared problems, and ordinary group debates when a natural "
+        "take or short curious follow-up fits. relevant_stances are optional background "
+        "flavor: never abstain because the list is empty, and never force a reply merely "
+        "because a stance keyword appeared casually. Calibrate urge as follows: "
+        "7-10 for direct address/reply or a huge group moment/question aimed at everyone; "
+        "5-7 for active engaging group discussion where a real friend would naturally "
+        "chime in with a take, dry joke, or brief curious question; 4-5 for mild "
+        "amusement or acknowledgment better suited to one react emoji; 0-3 to ignore "
+        "1-on-1 exchanges clearly directed at another user, dry logistics or one-word "
+        "acks, unloaded media without [MENTIONED_YOU], or threads where you just spoke "
+        "in (YOU) and have nothing fresh to add. When reentry_active is true because "
+        "you have been quiet for hours and friends are having a real discussion, lean "
+        "toward reply with urge 5-7 once a substantive topic is on the table. "
+        "Use react sparingly with ONE emoji from: " + ALLOWED_PROMPT_EMOJIS
+        + ". Never invent emojis like 💀 or 😂. "
         "If video/audio couldn't load or stream and has no [MENTIONED_YOU], "
         "choose ignore (or react only if caption/thumbnail/replies make the joke clear); "
         "never reply just to say media didn't load or ask for a summary. "
@@ -98,7 +112,17 @@ def build_gatekeeper_messages(ctx: ChatContext) -> list[dict[str, Any]]:
         "bot output and never get baited into back-and-forth bot arguments."
     )
     current_time = _current_local_time(ctx)
-    user = f"energy: {ctx.energy:.2f}{_stance_lines(ctx)}\nrecent_messages:\n"
+    hours_since = (
+        f"{ctx.hours_since_bot_spoke:.1f}h"
+        if ctx.hours_since_bot_spoke is not None
+        else "unknown"
+    )
+    user = (
+        f"energy: {ctx.energy:.2f}\n"
+        f"hours_since_you_last_spoke: {hours_since}\n"
+        f'reentry_active: {"true" if ctx.reentry_active else "false"}'
+        f"{_stance_lines(ctx)}\nrecent_messages:\n"
+    )
     if current_time:
         user = f"{current_time}\n{user}"
     transcript = format_transcript(
@@ -128,10 +152,14 @@ def build_actor_messages(ctx: ChatContext, decision: GatekeeperDecision) -> list
         include_initial_stances=not ctx.stances_seeded, include_monthly_lore=True)
     system += (
         "\nAnti-Fixation Rule: Monthly lore, Weekly digest, relevant_stances, and "
-        "recalled_memories are passive background memory—NEVER force callbacks, "
-        "inside jokes, or pet topics into unrelated conversations. Address only "
-        "what is being talked about right now, and immediately let go of previous "
-        "topics once friends move on."
+        "recalled_memories are passive background memory and minor personality color, "
+        "not the character's entire identity. Backstory traits and stances are NEVER "
+        "a reason to pivot back to snacks, kebabs, crypto, punctuality, or other pet "
+        "topics. When friends discuss any everyday topic, engage directly with THAT "
+        "topic: drop a natural take, riff on the story, or occasionally ask a short "
+        "casual follow-up question like a curious friend, never like an interviewer or "
+        "helpful AI assistant. Address only what is being talked about right now, and "
+        "immediately let go of previous topics once friends move on."
     )
     system += (
         "\nUnplayable Media Rule: NEVER mention being an AI or lacking audio/video "
@@ -204,7 +232,12 @@ def build_reflection_messages(persona: PersonaConfig, day_messages: list[Incomin
     current_weekly_digest: str, current_stances: list[StanceRecord],
     current_monthly_lore: str = "", *, existing_memories: list[MemoryItem] | None = None,
 ) -> list[dict[str, str]]:
-    system = _base_persona_prefix(persona, current_monthly_lore, current_weekly_digest)
+    system = _base_persona_prefix(
+        persona,
+        current_monthly_lore,
+        current_weekly_digest,
+        include_initial_stances=not bool(current_stances),
+    )
     system += (
         "\nConsolidate today's chat into neutral 3rd-person weekly_digest (<=350 words, "
         f"referring to {persona.name} by name, never 'I'), optional 3rd-person "
@@ -217,7 +250,10 @@ def build_reflection_messages(persona: PersonaConfig, day_messages: list[Incomin
         "if updating, preserve still-relevant facts from existing_monthly_lore. "
         "Do not duplicate existing_memories; if an existing memory changed or was "
         "contradicted today, emit the updated fact in new_memories with "
-        "supersedes_memory_id={<old_id>}."
+        "supersedes_memory_id={<old_id>}. Keep weekly_digest centered on what the "
+        "friends actually discussed, planned, and experienced, not on initial persona "
+        "quirks. Emit stance_updates with entity_type=\"topic\" or \"user\" when new "
+        "recurring topics, interests, or running jokes emerge in day_messages."
     )
     stance_text = "\n".join(f"- {s.entity_type}: {s.entity} | affinity={s.affinity:.2f} | opinion={s.opinion} | flexibility={s.flexibility:.2f}" for s in current_stances) or "(no existing stances)"
     memory_text = "\n".join(f"- [id={memory.id}] {memory.text}" for memory in existing_memories or []) or "(none)"

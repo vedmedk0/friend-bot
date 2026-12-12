@@ -97,6 +97,15 @@ class SQLiteStorage:
         ).fetchone()
         return None if row is None else (float(row["timestamp"]), bool(row["is_from_bot"]))
 
+    def get_last_bot_message_ts(self, chat_id: int) -> float | None:
+        row = self._conn.execute(
+            "SELECT timestamp FROM messages "
+            "WHERE chat_id=? AND is_from_bot=1 "
+            "ORDER BY timestamp DESC,id DESC LIMIT 1",
+            (chat_id,),
+        ).fetchone()
+        return None if row is None else float(row["timestamp"])
+
     def _map_row(self, row: sqlite3.Row) -> IncomingMessage:
         return IncomingMessage(
             chat_id=row["chat_id"], message_id=row["message_id"],

@@ -227,6 +227,19 @@ def test_reflection_prompt_includes_memory_ids_and_dedup_instruction() -> None:
     assert "Do not duplicate existing_memories" in messages[0]["content"]
 
 
+def test_reflection_prompt_omits_initial_stances_when_stances_exist() -> None:
+    stance = StanceRecord(entity="sauna", opinion="likes saunas")
+
+    messages = build_reflection_messages(
+        persona(),
+        [message(1, "Sauna plans")],
+        "",
+        [stance],
+    )
+
+    assert "Initial stances:" not in messages[0]["content"]
+
+
 def test_json_prompts_require_a_single_unfenced_json_object() -> None:
     ctx = context(2, 1.0)
     reflection = build_reflection_messages(persona(), ctx.recent_messages, "", [])

@@ -230,15 +230,76 @@ def test_warm_window_allows_single_unmentioned_follow_up() -> None:
     assert policy.should_call_gatekeeper(-1, 135.0) == (True, "warm follow-up ready")
 
 
+def test_sliding_chatter_window_keeps_messages_three_minutes_apart() -> None:
+    policy = SocialPolicy()
+    for message_id, now in enumerate((0.0, 180.0, 360.0), start=1):
+        policy.record_incoming(
+            -1,
+            message(-1, message_id, f"chat {message_id}", now),
+            now,
+            hard_trigger=False,
+        )
+        policy.defer_or_clear_batch(
+            -1,
+            now,
+            "below chatter threshold",
+        )
+
+    assert policy.get_state(-1).pending_count == 3
+    assert policy.should_call_gatekeeper(-1, 360.0) == (
+        True,
+        "chatter batch ready",
+    )
+
+
+def test_post_silence_reentry_requires_two_messages_and_urge_four() -> None:
+    policy = SocialPolicy()
+    policy.seed_history(
+        -1,
+        last_message_at=0.0,
+        last_bot_reply_at=0.0,
+    )
+    policy.record_incoming(
+        -1,
+        message(-1, 1, "new topic", 7200.0),
+        7200.0,
+        hard_trigger=False,
+    )
+    assert policy.is_reentry(-1, 7200.0)
+    assert policy.should_call_gatekeeper(-1, 7200.0)[0] is False
+
+    policy.record_incoming(
+        -1,
+        message(-1, 2, "someone has thoughts", 7201.0),
+        7201.0,
+        hard_trigger=False,
+    )
+    assert policy.should_call_gatekeeper(-1, 7201.0) == (
+        True,
+        "reentry chatter ready",
+    )
+    allowed = policy.apply_energy_gate(
+        -1,
+        GatekeeperDecision(action="reply", urge=4),
+        7201.0,
+        hard_trigger=False,
+        reentry=True,
+    )
+    assert allowed.action == "reply"
+
+    policy.record_bot_reply(-1, 7201.0)
+    assert policy.get_state(-1).reentry_until is None
+
+
 @pytest.mark.asyncio
 async def test_slow_chatter_accumulates_across_quiet_periods(tmp_path: Path) -> None:
     llm = FixtureLLMProvider([GatekeeperDecision(action="ignore", urge=0)])
     clock = FakeClock(initial_time=0.0)
     engine, storage, _ = engine_for(tmp_path, llm, clock)
 
-    for index in range(4):
+    for index in range(3):
         await engine.enqueue_message(message(-1, index + 1, f"chat {index}", clock.now()))
-        if index < 3:
+        if index < 2:
             clock.advance(15.0)
             await engine.flush_due()
             assert engine.policy.get_state(-1).pending_count == index + 1

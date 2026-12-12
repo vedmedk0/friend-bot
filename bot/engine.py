@@ -85,6 +85,13 @@ class BotEngine:
                 msg, persona.name, self.bot_username, persona.aliases
             )
         ) if allow_external_trigger else False
+        last = self.storage.get_last_message_info(msg.chat_id)
+        last_message_at = last[0] if last is not None else None
+        self.policy.seed_history(
+            msg.chat_id,
+            last_message_at=last_message_at,
+            last_bot_reply_at=self.storage.get_last_bot_message_ts(msg.chat_id),
+        )
         if not self.storage.save_message(msg, is_from_bot=False): return False
         self.policy.record_incoming(msg.chat_id, msg, now, hard_trigger=hard)
         return True
@@ -116,6 +123,8 @@ class BotEngine:
                 return GatekeeperDecision(action="ignore", urge=0, reason=reason)
         unread_ids = frozenset(state.pending_message_ids)
         batch_had_human = state.human_pending_count > 0
+        reentry_active = self.policy.is_reentry(chat_id, now)
+        hours_since_bot_spoke = self.policy.hours_since_bot_reply(chat_id, now)
         self.policy.clear_batch(chat_id)
         persona = self.persona_registry.get_for_chat(chat_id)
         recent = self.storage.get_recent_messages(chat_id, self.context_limit)
@@ -147,7 +156,23 @@ class BotEngine:
             self.memory_store.seed_initial_stances(chat_id, persona, now)
             weekly_digest, monthly_lore, _ = self.memory_store.get_digests(chat_id)
             relevant = self.memory_store.get_relevant_stances(chat_id, persona.slug, recent)
-        ctx = ChatContext(chat_id=chat_id, persona=persona, bot_username=self.bot_username, timezone=self.timezone, now_ts=now, recent_messages=recent, unread_message_ids=unread_ids, weekly_digest=weekly_digest, monthly_lore=monthly_lore, relevant_stances=relevant, stances_seeded=self.memory_store is not None, energy=self.policy.current_energy(chat_id, now), visual_inputs=visuals)
+        ctx = ChatContext(
+            chat_id=chat_id,
+            persona=persona,
+            bot_username=self.bot_username,
+            timezone=self.timezone,
+            now_ts=now,
+            recent_messages=recent,
+            unread_message_ids=unread_ids,
+            weekly_digest=weekly_digest,
+            monthly_lore=monthly_lore,
+            relevant_stances=relevant,
+            stances_seeded=self.memory_store is not None,
+            energy=self.policy.current_energy(chat_id, now),
+            visual_inputs=visuals,
+            hours_since_bot_spoke=hours_since_bot_spoke,
+            reentry_active=reentry_active,
+        )
         raw = await self.llm.decide_gatekeeper(ctx)
         updates = {mid: desc for mid, desc in raw.image_descriptions.items() if self.storage.update_image_summary(chat_id, mid, desc)}
         if updates:
@@ -160,7 +185,13 @@ class BotEngine:
                 update={"recent_messages": recent, "relevant_stances": relevant}
             )
         effective_hard = hard if raw.direct_address is None else (protocol_direct or raw.direct_address)
-        decision = self.policy.apply_energy_gate(chat_id, raw, self.clock.now(), hard_trigger=effective_hard)
+        decision = self.policy.apply_energy_gate(
+            chat_id,
+            raw,
+            self.clock.now(),
+            hard_trigger=effective_hard,
+            reentry=reentry_active,
+        )
         target = decision.target_message_id if decision.target_message_id is not None else fallback
         await self._execute(
             chat_id, ctx, decision, target, batch_had_human=batch_had_human

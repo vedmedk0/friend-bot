@@ -13,19 +13,24 @@ class PolicyConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
     debounce_seconds: float = 15.0
     max_wait_seconds: float = 60.0
-    min_chatter_messages: int = 4
+    min_chatter_messages: int = 3
     energy_regen_per_minute: float = 0.10
     reply_energy_cost: float = 0.15
     react_energy_cost: float = 0.05
     min_reply_energy: float = 0.15
     min_react_energy: float = 0.05
-    base_chatter_reply_urge: int = 6
+    base_chatter_reply_urge: int = 5
     base_direct_reply_urge: int = 4
     min_react_urge: int = 4
     hard_trigger_debounce_seconds: float = 0.0
     warm_window_seconds: float = 180.0
     chatter_window_seconds: float = 300.0
     max_bot_replies_without_human: int = 1
+    reentry_min_messages: int = 2
+    reentry_chat_quiet_seconds: float = 7200.0
+    reentry_bot_silence_seconds: float = 10800.0
+    reentry_window_seconds: float = 900.0
+    reentry_urge_discount: int = 1
 
 @dataclass
 class ChatBufferState:
@@ -43,6 +48,9 @@ class ChatBufferState:
     last_bot_reply_at: float | None = None
     human_pending_count: int = 0
     bot_replies_since_human: int = 0
+    last_seen_message_at: float | None = None
+    reentry_until: float | None = None
+    history_seeded: bool = False
 
 class SocialPolicy:
     def __init__(self, config: PolicyConfig | None = None) -> None:
@@ -51,7 +59,24 @@ class SocialPolicy:
     def get_state(self, chat_id: int) -> ChatBufferState:
         return self._states.setdefault(chat_id, ChatBufferState())
     def record_bot_reply(self, chat_id: int, now: float) -> None:
-        self.get_state(chat_id).last_bot_reply_at = now
+        state = self.get_state(chat_id)
+        state.last_bot_reply_at = now
+        state.reentry_until = None
+    def seed_history(
+        self,
+        chat_id: int,
+        *,
+        last_message_at: float | None,
+        last_bot_reply_at: float | None,
+    ) -> None:
+        state = self.get_state(chat_id)
+        if state.history_seeded:
+            return
+        state.history_seeded = True
+        if state.last_seen_message_at is None:
+            state.last_seen_message_at = last_message_at
+        if state.last_bot_reply_at is None:
+            state.last_bot_reply_at = last_bot_reply_at
     def can_external_bot_trigger(self, chat_id: int) -> bool:
         return (
             self.get_state(chat_id).bot_replies_since_human
@@ -62,6 +87,19 @@ class SocialPolicy:
     def is_warm(self, chat_id: int, now: float) -> bool:
         last = self.get_state(chat_id).last_bot_reply_at
         return last is not None and 0.0 <= (now - last) <= self.config.warm_window_seconds
+    def hours_since_bot_reply(self, chat_id: int, now: float) -> float | None:
+        last = self.get_state(chat_id).last_bot_reply_at
+        return None if last is None else max(0.0, (now - last) / 3600.0)
+    def is_reentry(self, chat_id: int, now: float) -> bool:
+        if self.is_warm(chat_id, now):
+            return False
+        state = self.get_state(chat_id)
+        window_active = state.reentry_until is not None and now <= state.reentry_until
+        bot_silent = (
+            state.last_bot_reply_at is not None
+            and (now - state.last_bot_reply_at) >= self.config.reentry_bot_silence_seconds
+        )
+        return window_active or bot_silent
     def detect_protocol_mention(self, msg: IncomingMessage, bot_username: str) -> bool:
         if msg.is_bot_mentioned or msg.is_reply_to_bot:
             return True
@@ -88,12 +126,19 @@ class SocialPolicy:
         self.current_energy(chat_id, now)
         state = self.get_state(chat_id)
         if (
-            state.first_pending_at is not None
+            state.last_pending_at is not None
             and not state.has_hard_trigger
-            and now - state.first_pending_at > self.config.chatter_window_seconds
+            and now - state.last_pending_at > self.config.chatter_window_seconds
         ):
             self.clear_batch(chat_id)
             state = self.get_state(chat_id)
+        if (
+            not msg.is_external_bot
+            and state.last_seen_message_at is not None
+            and now - state.last_seen_message_at >= self.config.reentry_chat_quiet_seconds
+        ):
+            state.reentry_until = now + self.config.reentry_window_seconds
+        state.last_seen_message_at = now
         allow_trigger = (
             not msg.is_external_bot
             or state.bot_replies_since_human
@@ -152,11 +197,21 @@ class SocialPolicy:
             return True, "hard trigger"
         if state.human_pending_count == 0:
             return False, "bot-only chatter ignored"
-        required_msgs = 1 if self.is_warm(chat_id, now) else self.config.min_chatter_messages
+        if self.is_warm(chat_id, now):
+            required_msgs = 1
+            reentry = False
+        elif self.is_reentry(chat_id, now):
+            required_msgs = self.config.reentry_min_messages
+            reentry = True
+        else:
+            required_msgs = self.config.min_chatter_messages
+            reentry = False
         if state.pending_count < required_msgs: return False, "below chatter threshold"
         if energy < self.config.min_reply_energy: return False, "low energy: skipping unmentioned chatter"
+        if reentry:
+            return True, "reentry chatter ready"
         return True, "warm follow-up ready" if required_msgs == 1 else "chatter batch ready"
-    def apply_energy_gate(self, chat_id: int, decision: GatekeeperDecision, now: float, *, hard_trigger: bool) -> GatekeeperDecision:
+    def apply_energy_gate(self, chat_id: int, decision: GatekeeperDecision, now: float, *, hard_trigger: bool, reentry: bool = False) -> GatekeeperDecision:
         energy = self.current_energy(chat_id, now)
         state = self.get_state(chat_id)
         valid_emoji = normalize_reaction(decision.emoji)
@@ -182,6 +237,11 @@ class SocialPolicy:
         base = self.config.base_direct_reply_urge if hard_trigger else self.config.base_chatter_reply_urge
         fatigue_scale = 3 if hard_trigger else 5
         required = min(10, base + round((1.0 - energy) * fatigue_scale))
+        if not hard_trigger and reentry:
+            required = max(
+                self.config.base_direct_reply_urge,
+                required - self.config.reentry_urge_discount,
+            )
         if decision.urge < required:
             if valid_emoji is not None and decision.urge >= self.config.min_react_urge and energy >= self.config.min_react_energy:
                 state.energy = round(max(0.0, energy - self.config.react_energy_cost), 4)
@@ -205,8 +265,8 @@ class SocialPolicy:
         state = self.get_state(chat_id)
         if (
             reason == "below chatter threshold"
-            and state.first_pending_at is not None
-            and now - state.first_pending_at <= self.config.chatter_window_seconds
+            and state.last_pending_at is not None
+            and now - state.last_pending_at <= self.config.chatter_window_seconds
         ):
             state.evaluated_pending_count = state.pending_count
             return

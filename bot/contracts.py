@@ -83,6 +83,8 @@ class ChatContext(BaseModel):
     recalled_memories: list[MemoryItem] = Field(default_factory=list)
     energy: float = Field(default=1.0, ge=0.0, le=1.0)
     visual_inputs: list[VisualInput] = Field(default_factory=list)
+    hours_since_bot_spoke: float | None = None
+    reentry_active: bool = False
 class GatekeeperDecision(BaseModel):
     action: Literal["ignore", "react", "reply"] = "ignore"
     urge: int = Field(default=0, ge=0, le=10)
