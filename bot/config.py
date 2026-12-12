@@ -121,7 +121,7 @@ def load_config(
             "deepseek/deepseek-v4.1-flash-1017",
         ),
         openrouter_actor_model=actor_model,
-        openrouter_rpg_model=values.get("OPENROUTER_RPG_MODEL", actor_model),
+        openrouter_rpg_model=values.get("OPENROUTER_RPG_MODEL") or actor_model,
         openrouter_gatekeeper_reasoning=_reasoning_effort(
             values.get("OPENROUTER_GATEKEEPER_REASONING", "low"),
             "OPENROUTER_GATEKEEPER_REASONING",

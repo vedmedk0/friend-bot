@@ -98,6 +98,15 @@ def test_loads_rpg_config_and_falls_back_to_actor_model() -> None:
     assert config.rpg_action_window_seconds == 37.5
     assert config.rpg_idle_reset_hours == 0.0
 
+    empty_model = load_config(
+        environ={
+            "OPENROUTER_ACTOR_MODEL": "actor/model",
+            "OPENROUTER_RPG_MODEL": "",
+        },
+        env_file=None,
+    )
+    assert empty_model.openrouter_rpg_model == "actor/model"
+
     overridden = load_config(
         environ={
             "OPENROUTER_ACTOR_MODEL": "actor/model",
