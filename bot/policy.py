@@ -11,19 +11,19 @@ from bot.text_match import matches_any_phrase
 
 class PolicyConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
-    debounce_seconds: float = 15.0
+    debounce_seconds: float = 30.0
     max_wait_seconds: float = 60.0
-    min_chatter_messages: int = 3
-    energy_regen_per_minute: float = 0.10
-    reply_energy_cost: float = 0.15
+    min_chatter_messages: int = 5
+    energy_regen_per_minute: float = 0.04
+    reply_energy_cost: float = 0.2
     react_energy_cost: float = 0.05
     min_reply_energy: float = 0.15
     min_react_energy: float = 0.05
-    base_chatter_reply_urge: int = 5
+    base_chatter_reply_urge: int = 7
     base_direct_reply_urge: int = 4
     min_react_urge: int = 4
     hard_trigger_debounce_seconds: float = 0.0
-    warm_window_seconds: float = 180.0
+    warm_window_seconds: float = 60.0
     chatter_window_seconds: float = 300.0
     max_bot_replies_without_human: int = 1
     reentry_min_messages: int = 2
