@@ -43,10 +43,17 @@ class ReturningSink:
         _ = chat_id
 
     async def send_text(
-        self, chat_id: int, text: str, reply_to_message_id: int | None = None
+        self, chat_id: int, text: str, reply_to_message_id: int | None = None, *,
+        parse_mode: str | None = None, reply_markup=None,
     ) -> int | None:
-        _ = (chat_id, text, reply_to_message_id)
+        _ = (chat_id, text, reply_to_message_id, parse_mode, reply_markup)
         return self.sent_id
+
+    async def send_photo(self, chat_id: int, photo_url: str, **kwargs) -> None:
+        _ = (chat_id, photo_url, kwargs)
+
+    async def send_chat_action(self, chat_id: int, action: str = "upload_photo") -> None:
+        _ = (chat_id, action)
 
     async def send_reaction(
         self, chat_id: int, message_id: int, emoji: str

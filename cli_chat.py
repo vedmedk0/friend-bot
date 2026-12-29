@@ -5,7 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from bot.clock import FakeClock
-from bot.contracts import GatekeeperDecision, IncomingMessage
+from bot.contracts import GatekeeperDecision, IncomingMessage, InlineButton
 from bot.engine import BotEngine
 from bot.jobs import BotJobs, JobsConfig
 from bot.llm_dummy import DummyLLMProvider
@@ -24,9 +24,28 @@ class ConsoleSink:
     async def send_reaction(self, chat_id: int, message_id: int, emoji: str) -> None:
         self.events.append({"type":"reaction","chat_id":chat_id,"message_id":message_id,"emoji":emoji})
         self.printer(f"  [SINK:react] msg#{message_id} <- {emoji}")
-    async def send_text(self, chat_id: int, text: str, reply_to_message_id: int | None = None) -> None:
+    async def send_text(
+        self, chat_id: int, text: str, reply_to_message_id: int | None = None, *,
+        parse_mode: str | None = None,
+        reply_markup: list[list[InlineButton]] | None = None,
+    ) -> None:
+        _ = (parse_mode, reply_markup)
         self.events.append({"type":"text","chat_id":chat_id,"text":text,"reply_to":reply_to_message_id})
         self.printer(f"  [SINK:reply -> msg#{reply_to_message_id}] {text}")
+
+    async def send_chat_action(self, chat_id: int, action: str = "upload_photo") -> None:
+        self.events.append({"type": "chat_action", "chat_id": chat_id, "action": action})
+
+    async def send_photo(
+        self, chat_id: int, photo_url: str, *, caption: str | None = None,
+        reply_to_message_id: int | None = None, has_spoiler: bool = False,
+        reply_markup: list[list[InlineButton]] | None = None,
+    ) -> None:
+        self.events.append({
+            "type": "photo", "chat_id": chat_id, "photo_url": photo_url,
+            "caption": caption, "reply_to": reply_to_message_id,
+            "has_spoiler": has_spoiler, "reply_markup": reply_markup,
+        })
 
 class CLIChatSession:
     def __init__(self, engine: BotEngine, storage: SQLiteStorage, personas: PersonaRegistry, clock: FakeClock, sink: ConsoleSink, chat_id: int=-1001, bot_username: str="friend_dev_bot", printer: Callable[[str], None]=print, memory_store: MemoryStore|None=None, jobs: BotJobs|None=None) -> None:

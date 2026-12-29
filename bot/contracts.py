@@ -1,9 +1,17 @@
 import re
+from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 MediaKind = Literal["photo", "sticker", "voice", "audio", "video", "video_note"]
+
+
+@dataclass(frozen=True)
+class InlineButton:
+    text: str
+    url: str | None = None
+    callback_data: str | None = None
 
 
 class IncomingMessage(BaseModel):
@@ -171,7 +179,17 @@ class Clock(Protocol):
 @runtime_checkable
 class ChatSink(Protocol):
     async def send_typing(self, chat_id: int) -> None: ...
-    async def send_text(self, chat_id: int, text: str, reply_to_message_id: int | None = None) -> int | None: ...
+    async def send_text(
+        self, chat_id: int, text: str, reply_to_message_id: int | None = None, *,
+        parse_mode: str | None = None,
+        reply_markup: list[list[InlineButton]] | None = None,
+    ) -> int | None: ...
+    async def send_photo(
+        self, chat_id: int, photo_url: str, *, caption: str | None = None,
+        reply_to_message_id: int | None = None, has_spoiler: bool = False,
+        reply_markup: list[list[InlineButton]] | None = None,
+    ) -> None: ...
+    async def send_chat_action(self, chat_id: int, action: str = "upload_photo") -> None: ...
     async def send_reaction(self, chat_id: int, message_id: int, emoji: str) -> None: ...
 @runtime_checkable
 class MediaFetcher(Protocol):

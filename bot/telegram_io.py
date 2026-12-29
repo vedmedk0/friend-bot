@@ -5,9 +5,9 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.types import ReactionTypeEmoji
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji
 
-from bot.contracts import IncomingMessage
+from bot.contracts import IncomingMessage, InlineButton
 from bot.media_stt import MAX_STT_BYTES, extract_telegram_media_meta
 from bot.reactions import normalize_reaction
 from bot.storage import SQLiteStorage
@@ -16,9 +16,29 @@ from bot.vision import encode_jpeg_data_url, pick_telegram_photo_file_id
 logger = logging.getLogger(__name__)
 
 
+def _inline_keyboard_markup(
+    rows: list[list[InlineButton]] | None,
+) -> InlineKeyboardMarkup | None:
+    if rows is None:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=button.text, url=button.url, callback_data=button.callback_data)
+         for button in row]
+        for row in rows
+    ])
+
+
 class TelegramBotLike(Protocol):
     async def send_chat_action(self, *, chat_id: int, action: str) -> Any: ...
-    async def send_message(self, *, chat_id: int, text: str, reply_to_message_id: int | None = None) -> Any: ...
+    async def send_message(
+        self, *, chat_id: int, text: str, reply_to_message_id: int | None = None,
+        parse_mode: str | None = None, reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> Any: ...
+    async def send_photo(
+        self, *, chat_id: int, photo: str, caption: str | None = None,
+        reply_to_message_id: int | None = None, has_spoiler: bool = False,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> Any: ...
     async def set_message_reaction(self, *, chat_id: int, message_id: int, reaction: list[Any]) -> Any: ...
     async def download(self, file: Any, destination: Any = None) -> Any: ...
 
@@ -52,9 +72,22 @@ class TelegramSink:
         except TelegramAPIError as exc:
             logger.warning("Failed to send typing action: %s", exc)
 
-    async def send_text(self, chat_id: int, text: str, reply_to_message_id: int | None = None) -> int | None:
+    async def send_text(
+        self, chat_id: int, text: str, reply_to_message_id: int | None = None, *,
+        parse_mode: str | None = None,
+        reply_markup: list[list[InlineButton]] | None = None,
+    ) -> int | None:
         try:
-            sent = await self.bot.send_message(chat_id=chat_id, text=text, reply_to_message_id=reply_to_message_id)
+            kwargs: dict[str, Any] = {
+                "chat_id": chat_id, "text": text,
+                "reply_to_message_id": reply_to_message_id,
+            }
+            if parse_mode is not None:
+                kwargs["parse_mode"] = parse_mode
+            markup = _inline_keyboard_markup(reply_markup)
+            if markup is not None:
+                kwargs["reply_markup"] = markup
+            sent = await self.bot.send_message(**kwargs)
             return getattr(sent, "message_id", None)
         except TelegramBadRequest as exc:
             if reply_to_message_id is not None:
@@ -69,6 +102,23 @@ class TelegramSink:
         except TelegramAPIError as exc:
             logger.warning("Failed to send message: %s", exc)
             return 0
+
+    async def send_photo(
+        self, chat_id: int, photo_url: str, *, caption: str | None = None,
+        reply_to_message_id: int | None = None, has_spoiler: bool = False,
+        reply_markup: list[list[InlineButton]] | None = None,
+    ) -> None:
+        await self.bot.send_photo(
+            chat_id=chat_id, photo=photo_url, caption=caption,
+            reply_to_message_id=reply_to_message_id, has_spoiler=has_spoiler,
+            reply_markup=_inline_keyboard_markup(reply_markup),
+        )
+
+    async def send_chat_action(self, chat_id: int, action: str = "upload_photo") -> None:
+        try:
+            await self.bot.send_chat_action(chat_id=chat_id, action=action)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed to send chat action %s: %s", action, exc)
 
     async def send_reaction(self, chat_id: int, message_id: int, emoji: str) -> None:
         valid = normalize_reaction(emoji)

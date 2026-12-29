@@ -22,14 +22,24 @@ class FakeTelegramBot:
     def __init__(self) -> None:
         self.chat_actions: list[dict] = []
         self.messages: list[dict] = []
+        self.photos: list[dict] = []
         self.reactions: list[dict] = []
         self.raise_reaction_bad_request = False
 
     async def send_chat_action(self, *, chat_id: int, action: str) -> None:
         self.chat_actions.append({"chat_id": chat_id, "action": action})
 
-    async def send_message(self, *, chat_id: int, text: str, reply_to_message_id: int | None = None) -> None:
-        self.messages.append({"chat_id": chat_id, "text": text, "reply_to_message_id": reply_to_message_id})
+    async def send_message(
+        self, *, chat_id: int, text: str, reply_to_message_id: int | None = None,
+        parse_mode: str | None = None, reply_markup=None,
+    ) -> None:
+        self.messages.append({
+            "chat_id": chat_id, "text": text, "reply_to_message_id": reply_to_message_id,
+            "parse_mode": parse_mode, "reply_markup": reply_markup,
+        })
+
+    async def send_photo(self, **kwargs) -> None:
+        self.photos.append(kwargs)
 
     async def set_message_reaction(self, *, chat_id: int, message_id: int, reaction: list) -> None:
         if self.raise_reaction_bad_request:
@@ -121,7 +131,10 @@ def test_forward_origin_labels_are_mapped() -> None:
 @pytest.mark.asyncio
 async def test_sink_download_fails_closed_and_send_text_returns_or_reports_id() -> None:
     class RetryBot(FakeTelegramBot):
-        async def send_message(self, *, chat_id: int, text: str, reply_to_message_id: int | None = None):
+        async def send_message(
+            self, *, chat_id: int, text: str, reply_to_message_id: int | None = None,
+            parse_mode: str | None = None, reply_markup=None,
+        ):
             if reply_to_message_id is not None:
                 raise TelegramBadRequest(method=object(), message="invalid reply")
             return SimpleNamespace(message_id=42)
@@ -130,7 +143,10 @@ async def test_sink_download_fails_closed_and_send_text_returns_or_reports_id() 
             raise RuntimeError("download failed")
 
     class FailedBot(FakeTelegramBot):
-        async def send_message(self, *, chat_id: int, text: str, reply_to_message_id: int | None = None):
+        async def send_message(
+            self, *, chat_id: int, text: str, reply_to_message_id: int | None = None,
+            parse_mode: str | None = None, reply_markup=None,
+        ):
             raise TelegramAPIError(method=object(), message="send failed")
 
     sink = TelegramSink(RetryBot())
