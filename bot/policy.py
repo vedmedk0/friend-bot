@@ -11,11 +11,11 @@ from bot.text_match import matches_any_phrase
 
 class PolicyConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
-    debounce_seconds: float = 30.0
+    debounce_seconds: float = 15.0
     max_wait_seconds: float = 60.0
-    min_chatter_messages: int = 5
+    min_chatter_messages: int = 3
     energy_regen_per_minute: float = 0.04
-    reply_energy_cost: float = 0.2
+    reply_energy_cost: float = 0.15
     react_energy_cost: float = 0.05
     min_reply_energy: float = 0.15
     min_react_energy: float = 0.05
@@ -234,8 +234,13 @@ class SocialPolicy:
                     reason="exhausted: downgraded reply to reaction",
                 )
             return GatekeeperDecision(action="ignore", urge=decision.urge, target_message_id=decision.target_message_id, reason="exhausted: cooling down")
-        base = self.config.base_direct_reply_urge if hard_trigger else self.config.base_chatter_reply_urge
-        fatigue_scale = 3 if hard_trigger else 5
+        direct_or_reentry = hard_trigger or reentry
+        base = (
+            self.config.base_direct_reply_urge
+            if direct_or_reentry
+            else self.config.base_chatter_reply_urge
+        )
+        fatigue_scale = 3 if direct_or_reentry else 5
         required = min(10, base + round((1.0 - energy) * fatigue_scale))
         if not hard_trigger and reentry:
             required = max(

@@ -61,7 +61,7 @@ async def test_dummy_engine_flows(tmp_path: Path) -> None:
     decision = await engine.handle_message(message(-1, 3, "what do you think @friend_dev_bot?"))
     assert decision.action == "reply"
     assert [event["type"] for event in sink.events[-2:]] == ["typing", "text"]
-    assert "[Mika/dummy]" in str(sink.events[-1]["text"])
+    assert "[Medved/dummy]" in str(sink.events[-1]["text"])
     assert sink.events[-1]["reply_to"] == 3
     assert len(clock.sleep_history) == 1
     assert storage.count_messages(-1) == 4

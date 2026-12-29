@@ -192,7 +192,7 @@ async def test_hard_trigger_persona_name_flushes_buffered_batch_immediately(
     engine, storage, _ = engine_for(tmp_path, llm, clock)
     result = await engine.enqueue_message(message(-1, 1, "anyone hungry", 0.0))
     assert result is None
-    decision = await engine.enqueue_message(message(-1, 2, "Mika are you in", 1.0))
+    decision = await engine.enqueue_message(message(-1, 2, "Medved are you in", 1.0))
     assert decision is not None
     assert len(llm.gatekeeper_calls) == 1
     assert len(llm.gatekeeper_calls[0].recent_messages) == 2
@@ -208,7 +208,7 @@ async def test_hard_trigger_debounce_batches_following_line(tmp_path: Path) -> N
     policy = SocialPolicy(PolicyConfig(hard_trigger_debounce_seconds=2.5))
     engine, storage, _ = engine_for(tmp_path, llm, clock, policy=policy)
 
-    await engine.enqueue_message(message(-1, 1, "Mika", 0.0))
+    await engine.enqueue_message(message(-1, 1, "Medved", 0.0))
     clock.advance(1.0)
     await engine.enqueue_message(message(-1, 2, "free at 8?", 1.0))
     clock.advance(2.4)
@@ -394,7 +394,7 @@ async def test_concurrent_flushes_for_chat_do_not_overlap_llm_calls(
     first = asyncio.create_task(engine.flush_chat(-1, force=True))
     await llm.started.wait()
     second = asyncio.create_task(
-        engine.enqueue_message(message(-1, 2, "Mika are you in", 1.0))
+        engine.enqueue_message(message(-1, 2, "Medved are you in", 1.0))
     )
     await asyncio.sleep(0)
     assert llm.max_active_calls == 1

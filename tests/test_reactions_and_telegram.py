@@ -297,12 +297,12 @@ async def test_group_mention_and_reply_to_bot_flow_end_to_end(tmp_path: Path) ->
     mentioned = tg_message(-100999, 10, 7, "@friend_dev_bot thoughts")
     assert await app.handle_tg_message(mentioned) == "enqueued"
     assert bot.chat_actions[-1] == {"chat_id": -100999, "action": "typing"}
-    assert "[Mika/dummy]" in bot.messages[-1]["text"]
+    assert "[Medved/dummy]" in bot.messages[-1]["text"]
     reply_user = SimpleNamespace(id=777, is_bot=False)
     reply_obj = SimpleNamespace(message_id=10, from_user=reply_user)
     reply = tg_message(-100999, 11, 8, "seriously", reply=reply_obj)
     mapped = map_telegram_message(reply, bot_id=777, bot_username="friend_dev_bot", storage=storage)
     assert mapped is not None and mapped.is_reply_to_bot
     assert await app.handle_tg_message(reply) == "enqueued"
-    assert "[Mika/dummy]" in bot.messages[-1]["text"]
+    assert "[Medved/dummy]" in bot.messages[-1]["text"]
     storage.close()
