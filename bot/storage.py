@@ -3,6 +3,8 @@ from pathlib import Path
 
 from bot.contracts import IncomingMessage
 
+PIKCHA_TTL_SECONDS: float = 7 * 24 * 60 * 60
+
 
 class SQLiteStorage:
     def __init__(self, db_path: Path | str) -> None:
@@ -34,6 +36,11 @@ class SQLiteStorage:
             "media_format TEXT,media_transcript TEXT,"
             "UNIQUE(chat_id,message_id))"
         )
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS pikcha_queries("
+            "query_key TEXT PRIMARY KEY,count INTEGER NOT NULL,"
+            "updated_at REAL NOT NULL)"
+        )
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages)")}
         migrations = {
             "photo_file_id": "TEXT", "image_summary": "TEXT",
@@ -48,6 +55,39 @@ class SQLiteStorage:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_chat_ts "
             "ON messages(chat_id, timestamp DESC, id DESC)"
+        )
+        self._conn.commit()
+
+    @staticmethod
+    def _normalize_pikcha_key(query: str) -> str:
+        return " ".join(query.strip().lower().split())
+
+    def peek_pikcha_count(
+        self, query: str, now: float, ttl_seconds: float = PIKCHA_TTL_SECONDS
+    ) -> int:
+        key = self._normalize_pikcha_key(query)
+        if not key:
+            return 1
+        row = self._conn.execute(
+            "SELECT count, updated_at FROM pikcha_queries WHERE query_key = ?", (key,)
+        ).fetchone()
+        if row is None or now - float(row["updated_at"]) >= ttl_seconds:
+            return 1
+        return int(row["count"]) + 1
+
+    def commit_pikcha_count(
+        self, query: str, count: int, now: float, ttl_seconds: float = PIKCHA_TTL_SECONDS
+    ) -> None:
+        key = self._normalize_pikcha_key(query)
+        if not key:
+            return
+        self._conn.execute(
+            "DELETE FROM pikcha_queries WHERE updated_at <= ?", (now - ttl_seconds,)
+        )
+        self._conn.execute(
+            "INSERT OR REPLACE INTO pikcha_queries (query_key, count, updated_at) "
+            "VALUES (?, ?, ?)",
+            (key, int(count), float(now)),
         )
         self._conn.commit()
 
