@@ -74,7 +74,7 @@ async def test_pikcha_text_and_callback_use_router_and_clear_spinner(
         pikcha=pikcha,
     )
 
-    assert await app.handle_tg_message(make_message("ПИКЧА  cats\n and dogs ")) == (
+    assert await app.handle_tg_message(make_message("МЕПИКЧА  cats\n and dogs ")) == (
         "pikcha_sent"
     )
     assert pikcha.calls == [(-100123, "cats and dogs", 17)]
@@ -137,7 +137,7 @@ async def test_unhandled_commands_external_bots_and_repeated_dispatchers(
         ) == "ignored_bot_command"
         enqueue.assert_not_awaited()
         assert await app.handle_tg_message(
-            routing_message("пикча коты", user_id=99, is_bot=True)
+            routing_message("мепикча коты", user_id=99, is_bot=True)
         ) == "enqueued"
         enqueue.assert_awaited_once()
         assert searcher.calls == []

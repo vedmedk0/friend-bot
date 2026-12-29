@@ -114,7 +114,7 @@ class RpgEnabledFilter(BaseFilter):
 
 
 class PikchaTextFilter(BaseFilter):
-    _pattern = re.compile(r"^пикча\s+(.+)$", re.IGNORECASE | re.DOTALL)
+    _pattern = re.compile(r"^мепикча\s+(.+)$", re.IGNORECASE | re.DOTALL)
 
     async def __call__(self, message: Any) -> bool | dict[str, str]:
         user = getattr(message, "from_user", None)

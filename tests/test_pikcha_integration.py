@@ -14,7 +14,7 @@ async def test_pikcha_text_callback_count_and_expiry(tmp_path, monkeypatch) -> N
     try:
         enqueue = AsyncMock()
         monkeypatch.setattr(app.engine, "enqueue_message", enqueue)
-        assert await app.handle_tg_message(make_message("Пикча рыжий кот")) == "pikcha"
+        assert await app.handle_tg_message(make_message("Мепикча рыжий кот")) == "pikcha"
         first = bot.photos[-1]
         assert first["photo"] == "https://images.test/1.jpg"
         markup = first["reply_markup"]
@@ -40,7 +40,7 @@ async def test_pikcha_text_callback_count_and_expiry(tmp_path, monkeypatch) -> N
         assert answers == [True]
 
         clock.advance(PIKCHA_TTL_SECONDS + 1)
-        assert await app.handle_tg_message(make_message("пикча рыжий кот")) == "pikcha"
+        assert await app.handle_tg_message(make_message("мепикча рыжий кот")) == "pikcha"
         assert bot.photos[-1]["reply_markup"].inline_keyboard[0][0].text == "🔥 1"
         assert searcher.calls == [
             ("рыжий кот", 1), ("рыжий кот", 2), ("рыжий кот", 1)
