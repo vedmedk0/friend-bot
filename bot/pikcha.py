@@ -8,11 +8,7 @@ from typing import Any, ClassVar, Protocol
 import aiohttp
 
 from bot.contracts import InlineButton
-from bot.pikcha_google import (  # noqa: F401
-    GoogleImageSearcher,
-    _GoogleResultParser,
-    parse_google_images_html,
-)
+from bot.pikcha_google import GoogleImageSearcher
 from bot.pikcha_types import PikchaImage
 from bot.storage import SQLiteStorage
 

@@ -1,51 +1,122 @@
+import json
 from pathlib import Path
+from typing import Self
 
 import pytest
 
 from bot.clock import FakeClock
-from bot.pikcha import (
-    GoogleImageSearcher,
-    PikchaImage,
-    PikchaService,
-    parse_google_images_html,
-)
+from bot.pikcha import GoogleImageSearcher, PikchaImage, PikchaService
 from bot.storage import SQLiteStorage
 
 
-def test_parse_google_images_html_filters_tiles_and_deduplicates() -> None:
-    raw_html = (
-        '<img class="HsbbGb" src="https://related.example/chip.jpg">'
-        '<div data-attrid="images universal" data-docid="first" '
-        'data-lpage="https://site.example/first">'
-        '<a class="LGWUSd" href="https://favicon.example/page">'
-        '<img src="https://favicon.example/icon.png"></a>'
-        '<a href="/imgres?imgurl=https%3A%2F%2Ffull.example%2Fcat.jpg'
-        '%3Fw%3D800%26h%3D600&imgrefurl=https%3A%2F%2Fref.example%2Fcat">'
-        '</a>'
-        '<div data-img-wrapper=""><div><img src="data:image/jpeg;base64,abc">'
-        '<img src="https://thumb.example/cat.jpg"></div></div>'
-        '</div>'
-        '<div data-attrid="images universal" data-docid="second">'
-        '<a class="LGWUSd" href="https://site.example/shared"></a>'
-        '<div data-img-wrapper=""><img src="https://thumb.example/second.jpg"></div>'
-        '</div>'
-        '<div data-attrid="images universal" data-docid="third">'
-        '<a class="LGWUSd" href="https://site.example/shared"></a>'
-        '<div data-img-wrapper=""><img src="https://thumb.example/third.jpg"></div>'
-        '</div>'
-        '<div data-attrid="images universal" data-docid="fourth">'
-        '<div data-img-wrapper=""><img src="https://thumb.example/second.jpg"></div>'
-        '</div>'
-        '<div data-attrid="images universal" data-docid="third">'
-        '<div data-img-wrapper=""><img src="https://thumb.example/docid-duplicate.jpg"></div>'
-        '</div>'
-    )
+class _FakeResponse:
+    def __init__(self, text: str, status: int = 200) -> None:
+        self._text = text
+        self.status = status
 
-    assert parse_google_images_html(raw_html) == [
-        PikchaImage("https://full.example/cat.jpg?w=800&h=600", "https://site.example/first"),
-        PikchaImage("https://thumb.example/second.jpg", "https://site.example/shared"),
-        PikchaImage("https://thumb.example/third.jpg", "https://site.example/shared"),
-    ]
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    def raise_for_status(self) -> None:
+        return None
+
+    async def text(self) -> str:
+        return self._text
+
+
+class _FakeSession:
+    closed = False
+
+    def __init__(self, responses: list[str]) -> None:
+        self.responses = iter(responses)
+        self.calls: list[tuple[str, dict[str, str]]] = []
+
+    def get(self, url: str, *, params: dict[str, str], headers: dict[str, str]) -> _FakeResponse:
+        _ = headers
+        self.calls.append((url, params))
+        return _FakeResponse(next(self.responses))
+
+
+def _cse_js(token: str) -> str:
+    return f"({json.dumps({'cse_token': token, 'cselibVersion': 'lib'})});"
+
+
+def _results_jsonp(image_url: str) -> str:
+    return f"_({json.dumps({'results': [{'unescapedUrl': image_url}]})});"
+
+
+@pytest.mark.asyncio
+async def test_google_search_reuses_token_across_searches(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _FakeSession(
+        [
+            _cse_js("token"),
+            _results_jsonp("https://img.example/one"),
+            _results_jsonp("https://img.example/two"),
+        ]
+    )
+    searcher = GoogleImageSearcher(FakeClock(initial_time=100.0))
+
+    async def get_session() -> _FakeSession:
+        return session
+
+    monkeypatch.setattr(searcher, "_get_session", get_session)
+    await searcher.search("cats", 1)
+    await searcher.search("dogs", 1)
+
+    assert [url for url, _ in session.calls].count(searcher.CSE_JS_URL) == 1
+    assert [url for url, _ in session.calls].count(searcher.ELEMENT_URL) == 2
+    assert session.calls[-1][1]["cse_tok"] == "token"
+
+
+@pytest.mark.asyncio
+async def test_google_search_refreshes_token_once_after_403(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _FakeSession(
+        [
+            _cse_js("old-token"),
+            '_({"error": {"code": 403, "message": "expired"}});',
+            _cse_js("new-token"),
+            _results_jsonp("https://img.example/ok"),
+        ]
+    )
+    searcher = GoogleImageSearcher(FakeClock(initial_time=100.0))
+
+    async def get_session() -> _FakeSession:
+        return session
+
+    monkeypatch.setattr(searcher, "_get_session", get_session)
+    result = await searcher.search("cats", 1)
+
+    assert result == PikchaImage("https://img.example/ok", "https://img.example/ok")
+    assert [url for url, _ in session.calls].count(searcher.CSE_JS_URL) == 2
+    element_calls = [params for url, params in session.calls if url == searcher.ELEMENT_URL]
+    assert [params["cse_tok"] for params in element_calls] == ["old-token", "new-token"]
+
+
+class _EmptySearcher(GoogleImageSearcher):
+    def __init__(self) -> None:
+        super().__init__(FakeClock(initial_time=100.0))
+        self.fetches = 0
+
+    async def _fetch(self, query: str, start: int) -> list[PikchaImage]:
+        _ = query, start
+        self.fetches += 1
+        return []
+
+
+@pytest.mark.asyncio
+async def test_google_search_does_not_cache_empty_results() -> None:
+    searcher = _EmptySearcher()
+
+    assert await searcher.search("cats", 1) is None
+    assert await searcher.search("cats", 1) is None
+
+    assert searcher.fetches == 2
+    assert ("cats", 0) not in searcher._cache
 
 
 class StubGoogleImageSearcher(GoogleImageSearcher):
