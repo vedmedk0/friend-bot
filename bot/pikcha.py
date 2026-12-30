@@ -2,22 +2,22 @@ import html
 import json
 import logging
 import re
-from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any, ClassVar, Protocol
 
 import aiohttp
 
 from bot.contracts import InlineButton
+from bot.pikcha_google import (  # noqa: F401
+    GoogleImageSearcher,
+    _GoogleResultParser,
+    parse_google_images_html,
+)
+from bot.pikcha_types import PikchaImage
 from bot.storage import SQLiteStorage
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass(frozen=True)
-class PikchaImage:
-    image_url: str
-    context_url: str
 
 class ImageSearcher(Protocol):
     async def search(self, query: str, index: int) -> PikchaImage | None: ...
@@ -148,7 +148,7 @@ class PikchaService:
         self._storage = storage
         self._sink = sink
         self._clock = clock
-        self._searcher = searcher or BingImageSearcher(clock=clock)
+        self._searcher = searcher or GoogleImageSearcher(clock=clock)
 
     async def send_pikcha(
         self, chat_id: int, query: str, *, reply_to_message_id: int | None = None,
