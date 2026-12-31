@@ -5,7 +5,7 @@ from typing import Self
 import pytest
 
 from bot.clock import FakeClock
-from bot.pikcha import GoogleImageSearcher, PikchaImage, PikchaService
+from bot.pikcha import DuckDuckGoImageSearcher, GoogleImageSearcher, PikchaImage, PikchaService
 from bot.storage import SQLiteStorage
 
 
@@ -149,11 +149,11 @@ async def test_google_search_caches_pages_and_falls_back_to_offset() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pikcha_service_defaults_to_google_searcher(tmp_path: Path) -> None:
+async def test_pikcha_service_defaults_to_duckduckgo_searcher(tmp_path: Path) -> None:
     storage = SQLiteStorage(tmp_path / "pikcha-google.db")
     service = PikchaService(storage, object(), FakeClock(initial_time=100.0))
 
-    assert isinstance(service._searcher, GoogleImageSearcher)
+    assert isinstance(service._searcher, DuckDuckGoImageSearcher)
 
     await service.aclose()
     storage.close()
